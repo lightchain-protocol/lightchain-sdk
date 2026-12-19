@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 import OpenAI from 'openai';
 import { type Address, createPublicClient, type Hex, http, isAddressEqual } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
-import { Lightchain, type LightchainJob, type Payment } from '../src/index.ts';
+import { Lightchain, type LightchainJob, networks, type Payment } from '../src/index.ts';
 
 const env = process.env;
 const network = env.LIGHTCHAIN_API_URL
@@ -25,6 +25,8 @@ const network = env.LIGHTCHAIN_API_URL
       apiUrl: env.LIGHTCHAIN_API_URL,
       rpcUrl: env.LIGHTCHAIN_RPC_URL ?? '',
       jobRegistry: env.LIGHTCHAIN_JOB_REGISTRY as Address,
+      agentRegistry: networks.testnet.agentRegistry,
+      agentsDomain: networks.testnet.agentsDomain,
     }
   : ((env.LIGHTCHAIN_NETWORK ?? 'testnet') as 'mainnet' | 'testnet');
 const model = env.LIGHTCHAIN_MODEL;

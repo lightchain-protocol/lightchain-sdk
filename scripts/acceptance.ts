@@ -26,6 +26,8 @@ const network = env.LIGHTCHAIN_API_URL
       apiUrl: env.LIGHTCHAIN_API_URL,
       rpcUrl: env.LIGHTCHAIN_RPC_URL ?? '',
       jobRegistry: env.LIGHTCHAIN_JOB_REGISTRY as Address,
+      agentRegistry: networks.testnet.agentRegistry,
+      agentsDomain: networks.testnet.agentsDomain,
     }
   : ((env.LIGHTCHAIN_NETWORK ?? 'testnet') as 'mainnet' | 'testnet');
 const account = privateKeyToAccount(env.WALLET_PRIVATE_KEY as Hex);
