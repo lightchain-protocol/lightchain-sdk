@@ -38,21 +38,42 @@ test('missing required arg rejects without fetching', async () => {
   assert.equal(calls.length, 0);
 });
 
-test('happy path', async () => {
-  const { f, calls } = fake({
-    ok: true,
-    json: async () => ({
-      output: 'a summary',
-      valid: true,
-      r: '...',
-      receipt: { jobId: '0xjob', sessionId: '0xsess', txHash: '0xtx', worker: '0xwrk' },
-    }),
+const R = JSON.stringify({ output: { summary: 'a summary' }, valid: true });
+const receipt = {
+  agent: '0x0000000000000000000000000000000000000001',
+  tool: 'summarise',
+  chainId: 8200,
+  jobId: '42',
+  sessionId: '7',
+  txHash: '0xtx',
+  worker: '0xwrk',
+};
+function ok(body: unknown, status = 200) {
+  return fake({ ok: true, status, json: async () => body });
+}
+function rejectsWith(p: Promise<unknown>, status: number, error?: string) {
+  return assert.rejects(p, (e: unknown) => {
+    assert.ok(e instanceof AgentCallError, `expected AgentCallError, got ${e}`);
+    assert.equal(e.status, status);
+    if (error) assert.deepEqual(e.body, { error });
+    return true;
   });
+}
+
+test('happy path: output/answer/valid are derived from r; receipt kept', async () => {
+  const { f, calls } = ok({ output: { summary: 'a summary' }, valid: true, r: R, receipt });
   const r = await callAgent(agent, 'summarise', { text: 'hello' }, { fetch: f });
-  assert.equal(r.output, 'a summary');
-  assert.equal(r.r, '...');
-  assert.equal(r.job.job_id, '0xjob');
+  assert.deepEqual(r.output, { summary: 'a summary' });
+  assert.equal(r.answer, undefined);
+  assert.equal(r.valid, true);
+  assert.equal(r.r, R);
+  assert.equal(r.job.job_id, '42');
+  assert.equal(r.job.session_id, '7');
   assert.equal(r.job.tx_hash, '0xtx');
+  assert.equal(r.job.worker, '0xwrk');
+  assert.equal(r.agent, receipt.agent);
+  assert.equal(r.tool, 'summarise');
+  assert.equal(r.chainId, 8200);
   assert.equal(calls[0][0], 'https://atlas.agents.testnet.lightchain.ai/v1/call/summarise');
 });
 
@@ -63,4 +84,42 @@ test('gateway error', async () => {
     assert.equal(e.status, 409);
     return true;
   });
+});
+
+test('text answer is derived from r even when the body omits it', async () => {
+  const { f } = ok({ r: JSON.stringify({ answer: 'hi', valid: false }), receipt });
+  const r = await callAgent(agent, 'summarise', { text: 'a' }, { fetch: f });
+  assert.equal(r.answer, 'hi');
+  assert.equal(r.output, undefined);
+  assert.equal(r.valid, false);
+});
+
+test('C1: forged output with an honest r is rejected', async () => {
+  const { f } = ok({ output: { summary: 'FORGED' }, valid: true, r: R, receipt });
+  await rejectsWith(callAgent(agent, 'summarise', { text: 'a' }, { fetch: f }), 200, 'gateway_output_mismatch');
+});
+
+test('C1: forged answer with an honest r is rejected', async () => {
+  const { f } = ok({ answer: 'FORGED', r: JSON.stringify({ answer: 'real', valid: false }), receipt });
+  await rejectsWith(callAgent(agent, 'summarise', { text: 'a' }, { fetch: f }), 200, 'gateway_output_mismatch');
+});
+
+test('missing receipt is an AgentCallError', async () => {
+  const { f } = ok({ output: { summary: 'a summary' }, valid: true, r: R });
+  await rejectsWith(callAgent(agent, 'summarise', { text: 'a' }, { fetch: f }), 200);
+});
+
+test('malformed receipt is an AgentCallError', async () => {
+  const { f } = ok({ r: R, receipt: { ...receipt, jobId: 42 } });
+  await rejectsWith(callAgent(agent, 'summarise', { text: 'a' }, { fetch: f }), 200);
+});
+
+test('non-string r is an AgentCallError', async () => {
+  const { f } = ok({ r: 5, receipt });
+  await rejectsWith(callAgent(agent, 'summarise', { text: 'a' }, { fetch: f }), 200);
+});
+
+test('r that is not JSON is an AgentCallError', async () => {
+  const { f } = ok({ r: 'not json', receipt });
+  await rejectsWith(callAgent(agent, 'summarise', { text: 'a' }, { fetch: f }), 200);
 });
