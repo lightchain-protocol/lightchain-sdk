@@ -8,10 +8,10 @@ export type Network = {
   rpcUrl: string;
   /** The JobRegistry proxy: prepaid balances and delegate authorizations live there. */
   jobRegistry: Address;
-  /** The AgentRegistry: resolves an agent label to its contract. */
-  agentRegistry: Address;
+  /** The AgentRegistry: resolves an agent label to its contract. Absent where agents are not deployed. */
+  agentRegistry?: Address;
   /** The domain agents are served under: `<label>.<agentsDomain>`. */
-  agentsDomain: string;
+  agentsDomain?: string;
 };
 
 export const networks = {
@@ -20,9 +20,6 @@ export const networks = {
     apiUrl: 'https://chat-api.mainnet.lightchain.ai',
     rpcUrl: 'https://rpc.mainnet.lightchain.ai',
     jobRegistry: '0xfB15F90298e4CcD7106E76fFB5e520315cC42B0b',
-    // TODO: mainnet AgentRegistry
-    agentRegistry: '0x0000000000000000000000000000000000000000',
-    agentsDomain: 'agents.lightchain.ai',
   },
   testnet: {
     chainId: 8200,

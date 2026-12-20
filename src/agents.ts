@@ -1,7 +1,8 @@
-import { type Address, createPublicClient, type Hex, http, keccak256, stringToBytes, zeroAddress } from 'viem';
+import { type Address, type Hex, keccak256, stringToBytes, zeroAddress } from 'viem';
 import { agentContractAbi, agentRegistryAbi, jobRegistryReadAbi } from './agent-abi.ts';
 import type { Lightchain, LightchainJob } from './client.ts';
 import type { Network } from './networks.ts';
+import { agreedBlock, assertChain, type ChainClient, type ChainNode, connectNodes, readAll } from './quorum.ts';
 import { cardsEqual, type LiveState, renderCard, type Tool, toolsOf } from './render-card.ts';
 
 export type AgentTool = Tool;
@@ -17,22 +18,48 @@ export type Agent = {
 export class AgentUnavailable extends Error {}
 /** The served card disagrees with the card rendered from chain. */
 export class CardMismatch extends Error {}
+/** The agent's card could not be fetched (non-2xx). */
+export class CardFetchError extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super(`agent card fetch failed: ${status}`);
+    this.status = status;
+  }
+}
+/** The network has no AgentRegistry (or agents domain) configured. */
+export class AgentsNotDeployed extends Error {
+  readonly chainId: string;
+  constructor(chainId: string) {
+    super(`agents are not deployed on chain ${chainId}: the network has no agentRegistry or agentsDomain`);
+    this.chainId = chainId;
+  }
+}
 
 /** Low-level chain reads, injectable so resolveAgent is testable without RPC. */
 export type AgentReader = {
   resolve(label: string): Promise<{ owner: Address; agent: Address }>;
-  manifest(agent: Address): Promise<{ profile: Hex; live: LiveState }>;
+  /** The agent's manifest at `blockNumber`, or at the reader's current block. */
+  manifest(agent: Address, blockNumber?: bigint): Promise<{ profile: Hex; live: LiveState }>;
+  /** The reader's current block: latest with one RPC, the agreed block with several. */
+  blockNumber(): Promise<bigint>;
 };
 
 export type ResolveDeps = {
   reader: AgentReader;
   fetchCard: (endpoint: string) => Promise<unknown>;
   endpointFor: (label: string) => string;
+  /** The chain the reader reads; a served card's `_meta` must name it. */
+  chainId: number;
+  /** How many blocks behind chain a served card may be and still be accepted (default 64n). */
+  maxCardStaleBlocks?: bigint;
 };
+
+export const DEFAULT_MAX_CARD_STALE_BLOCKS = 64n;
 
 /** Resolve `name` (with or without `.lcai`) on chain, and verify the served card against chain. */
 export async function resolveAgent(name: string, deps: ResolveDeps): Promise<Agent> {
-  const label = name.endsWith('.lcai') ? name.slice(0, -'.lcai'.length) : name;
+  const lower = name.toLowerCase();
+  const label = lower.endsWith('.lcai') ? lower.slice(0, -'.lcai'.length) : lower;
   if (!/^[a-z0-9-]{1,63}$/.test(label)) throw new Error(`invalid agent name: ${name}`);
 
   const { agent } = await deps.reader.resolve(label);
@@ -45,31 +72,130 @@ export async function resolveAgent(name: string, deps: ResolveDeps): Promise<Age
   const endpoint = deps.endpointFor(label);
   const rendered = renderCard({ label, profile, liveState: live });
   const served = await deps.fetchCard(endpoint);
-  if (typeof served !== 'object' || served === null || !cardsEqual(rendered, served)) {
+  if (typeof served !== 'object' || served === null) {
+    throw new CardMismatch(`served card for ${name} is not an object`);
+  }
+  const meta = metaOf(served);
+  if (meta !== undefined) {
+    const claimed = meta['ai.lightchain/agent'];
+    if (typeof claimed !== 'string' || !same(claimed, agent)) {
+      throw new CardMismatch(`served card for ${name} names agent ${String(claimed)}, not ${agent}`);
+    }
+    if (Number(meta['ai.lightchain/chainId']) !== deps.chainId) {
+      throw new CardMismatch(`served card for ${name} names chain ${String(meta['ai.lightchain/chainId'])}`);
+    }
+  }
+  if (!cardsEqual(rendered, served) && !(await staleButTrue(label, agent, served, meta, deps))) {
     throw new CardMismatch(`served card disagrees with chain for ${name}`);
   }
+  // Always the latest chain state, even when the served card was rendered at an older block.
   return { address: agent, name: `${label}.lcai`, endpoint, tools: toolsOf(profile), live };
 }
 
-/** Chain reads over viem. */
-export function chainReader(network: Network, rpcUrls?: string[]): AgentReader {
-  const client = createPublicClient({ transport: http(rpcUrls?.[0] ?? network.rpcUrl) });
+/** The served card's `_meta`; throws `CardMismatch` if present but not an object. */
+function metaOf(served: object): Record<string, unknown> | undefined {
+  if (!('_meta' in served) || served._meta === undefined) return undefined;
+  const m = served._meta;
+  if (typeof m !== 'object' || m === null || Array.isArray(m)) throw new CardMismatch('served card _meta is not an object');
+  return m as Record<string, unknown>;
+}
+
+/**
+ * A gateway may serve a card rendered a few blocks ago. Accept it when it names a block B within
+ * `maxCardStaleBlocks` of the reader's block and equals the card rendered from chain at B.
+ */
+async function staleButTrue(
+  label: string,
+  agent: Address,
+  served: object,
+  meta: Record<string, unknown> | undefined,
+  deps: ResolveDeps,
+): Promise<boolean> {
+  const b = meta?.['ai.lightchain/block'];
+  if (typeof b !== 'string' || !/^\d+$/.test(b)) return false;
+  const block = BigInt(b);
+  const latest = await deps.reader.blockNumber();
+  if (block > latest || latest - block > (deps.maxCardStaleBlocks ?? DEFAULT_MAX_CARD_STALE_BLOCKS)) return false;
+  const old = await deps.reader.manifest(agent, block);
+  return cardsEqual(renderCard({ label, profile: old.profile, liveState: old.live }), served);
+}
+
+/** Options for chain reads. */
+export type ChainReadOptions = {
+  /** With several RPCs: the most their heads may differ, in blocks (default 32n). */
+  maxHeadDistance?: bigint;
+};
+
+/** Checks the nodes' chain once, then picks the block to read at: none (latest) for one node, the agreed block for several. */
+function quorumSession(chainId: number, nodes: ChainNode[], opts: ChainReadOptions) {
+  let ready: Promise<void> | undefined;
+  const checked = () => {
+    ready ??= assertChain(nodes, chainId).catch((e) => {
+      ready = undefined;
+      throw e;
+    });
+    return ready;
+  };
+  return {
+    /** The block to read at when none is given; undefined means latest. */
+    async block(): Promise<bigint | undefined> {
+      await checked();
+      return nodes.length > 1 ? agreedBlock(nodes, opts.maxHeadDistance) : undefined;
+    },
+    async head(): Promise<bigint> {
+      await checked();
+      return nodes.length > 1 ? agreedBlock(nodes, opts.maxHeadDistance) : nodes[0].client.getBlockNumber();
+    },
+    async read<T>(
+      label: string,
+      block: bigint | undefined,
+      call: (c: ChainClient, b: bigint | undefined) => Promise<T>,
+    ): Promise<T> {
+      await checked();
+      return readAll(nodes, block, call, label);
+    },
+  };
+}
+
+function assertAgentsDeployed(network: Network): { agentRegistry: Address; agentsDomain: string } {
+  const { agentRegistry, agentsDomain } = network;
+  if (!agentRegistry || agentRegistry === zeroAddress || !agentsDomain) {
+    throw new AgentsNotDeployed(String(network.chainId));
+  }
+  return { agentRegistry, agentsDomain };
+}
+
+type ManifestResult = readonly [
+  Hex,
+  {
+    owner: Address;
+    modelId: Hex;
+    registryBalance: bigint;
+    paused: boolean;
+    retired: boolean;
+    profileVersion: number;
+    profileHash: Hex;
+    policy: { dailyCap: bigint };
+    spentToday: bigint;
+  },
+];
+
+/** Agent reads over the given nodes: one node is trusted; several must agree at one block. */
+export function agentReader(network: Network, nodes: ChainNode[], opts: ChainReadOptions = {}): AgentReader {
+  const { agentRegistry } = assertAgentsDeployed(network);
+  const q = quorumSession(network.chainId, nodes, opts);
   return {
     async resolve(label) {
-      const [owner, agent] = await client.readContract({
-        address: network.agentRegistry,
-        abi: agentRegistryAbi,
-        functionName: 'resolve',
-        args: [label],
-      });
+      const [owner, agent] = await q.read('AgentRegistry.resolve', await q.block(), (c, blockNumber) =>
+        c.readContract({ address: agentRegistry, abi: agentRegistryAbi, functionName: 'resolve', args: [label], blockNumber }),
+      ) as readonly [Address, Address];
       return { owner, agent };
     },
-    async manifest(agent) {
-      const [profile, live] = await client.readContract({
-        address: agent,
-        abi: agentContractAbi,
-        functionName: 'manifest',
-      });
+    async manifest(agent, blockNumber) {
+      const at = blockNumber ?? (await q.block());
+      const [profile, live] = (await q.read('Agent.manifest', at, (c, b) =>
+        c.readContract({ address: agent, abi: agentContractAbi, functionName: 'manifest', blockNumber: b }),
+      )) as ManifestResult;
       return {
         profile,
         live: {
@@ -85,14 +211,43 @@ export function chainReader(network: Network, rpcUrls?: string[]): AgentReader {
         },
       };
     },
+    blockNumber: () => q.head(),
   };
 }
 
-export function defaultResolveDeps(network: Network, rpcUrls?: string[]): ResolveDeps {
+/** Chain reads over viem, from `rpcUrls` (default: the network's RPC). */
+export function chainReader(network: Network, rpcUrls?: string[], opts: ChainReadOptions = {}): AgentReader {
+  assertAgentsDeployed(network);
+  return agentReader(network, connectNodes(rpcUrls ?? [network.rpcUrl]), opts);
+}
+
+export type ResolveOptions = ChainReadOptions & {
+  /** See `ResolveDeps.maxCardStaleBlocks`. */
+  maxCardStaleBlocks?: bigint;
+  /** The fetch used for the agent card (default: global fetch). */
+  fetch?: typeof fetch;
+};
+
+/**
+ * Production wiring for `resolveAgent`: chain reads from `rpcUrls` (default `[network.rpcUrl]`),
+ * the card from the agent's endpoint, uncached.
+ *
+ * With a single RPC (the default) that RPC is trusted. Pass two or more independently operated
+ * RPCs, ideally including your own node, to verify without trusting any one of them.
+ */
+export function defaultResolveDeps(network: Network, rpcUrls?: string[], opts: ResolveOptions = {}): ResolveDeps {
+  const { agentsDomain } = assertAgentsDeployed(network);
+  const doFetch = opts.fetch ?? fetch;
   return {
-    reader: chainReader(network, rpcUrls),
-    fetchCard: async (ep) => (await fetch(`${ep}/.well-known/agent-card.json`)).json(),
-    endpointFor: (label) => `https://${label}.${network.agentsDomain}`,
+    reader: chainReader(network, rpcUrls, opts),
+    fetchCard: async (ep) => {
+      const res = await doFetch(`${ep}/.well-known/agent-card.json?t=${Date.now()}`, { cache: 'no-store' });
+      if (!res.ok) throw new CardFetchError(res.status);
+      return res.json();
+    },
+    endpointFor: (label) => `https://${label}.${agentsDomain}`,
+    chainId: network.chainId,
+    ...(opts.maxCardStaleBlocks !== undefined && { maxCardStaleBlocks: opts.maxCardStaleBlocks }),
   };
 }
 
@@ -302,33 +457,63 @@ export async function verifyJob(jobId: string, deps: VerifyDeps, expect: VerifyE
   return { match: reasons.length === 0, commitment: f.commitment, computed, state: f.state, reasons };
 }
 
-/** Production wiring: job and session facts read from JobRegistry, R from the agent's endpoint. */
-export function verifyDeps(network: Network, endpoint: string, rpcUrls?: string[]): VerifyDeps {
-  const client = createPublicClient({ transport: http(rpcUrls?.[0] ?? network.rpcUrl) });
-  return {
-    async getJobFacts(jobId) {
-      const job = await client.readContract({
+type JobResult = { sessionId: bigint; worker: Address; state: number; responseCiphertextHash: Hex };
+type SessionResult = { user: Address; modelId: Hex };
+
+/** Job and session facts over the given nodes: one node is trusted; several must agree at one block. */
+export function jobFactsReader(
+  network: Network,
+  nodes: ChainNode[],
+  opts: ChainReadOptions = {},
+): VerifyDeps['getJobFacts'] {
+  const q = quorumSession(network.chainId, nodes, opts);
+  return async (jobId) => {
+    const block = await q.block();
+    const job = (await q.read('JobRegistry.getJob', block, (c, blockNumber) =>
+      c.readContract({
         address: network.jobRegistry,
         abi: jobRegistryReadAbi,
         functionName: 'getJob',
         args: [BigInt(jobId)],
-      });
-      const session = await client.readContract({
+        blockNumber,
+      }),
+    )) as JobResult;
+    const session = (await q.read('JobRegistry.getSession', block, (c, blockNumber) =>
+      c.readContract({
         address: network.jobRegistry,
         abi: jobRegistryReadAbi,
         functionName: 'getSession',
         args: [job.sessionId],
-      });
-      // responseCiphertextHash commits to keccak256(R) for public-output jobs; responseBlobHash is an EIP-4844 versioned hash.
-      return {
-        commitment: job.responseCiphertextHash,
-        state: job.state,
-        sessionId: job.sessionId,
-        worker: job.worker,
-        sessionUser: session.user,
-        sessionModelId: session.modelId,
-      };
-    },
+        blockNumber,
+      }),
+    )) as SessionResult;
+    // responseCiphertextHash commits to keccak256(R) for public-output jobs; responseBlobHash is an EIP-4844 versioned hash.
+    return {
+      commitment: job.responseCiphertextHash,
+      state: job.state,
+      sessionId: job.sessionId,
+      worker: job.worker,
+      sessionUser: session.user,
+      sessionModelId: session.modelId,
+    };
+  };
+}
+
+/**
+ * Production wiring: job and session facts read from JobRegistry over `rpcUrls` (default
+ * `[network.rpcUrl]`), R from the agent's endpoint.
+ *
+ * With a single RPC (the default) that RPC is trusted. Pass two or more independently operated
+ * RPCs, ideally including your own node, to verify without trusting any one of them.
+ */
+export function verifyDeps(
+  network: Network,
+  endpoint: string,
+  rpcUrls?: string[],
+  opts: ChainReadOptions = {},
+): VerifyDeps {
+  return {
+    getJobFacts: jobFactsReader(network, connectNodes(rpcUrls ?? [network.rpcUrl]), opts),
     // NOTE: depends on the gateway /v1/jobs endpoint (not yet deployed) — see plan Task 9
     async fetchR(jobId) {
       const res = await fetch(`${endpoint}/v1/jobs/${jobId}`);
@@ -339,8 +524,8 @@ export function verifyDeps(network: Network, endpoint: string, rpcUrls?: string[
   };
 }
 
-/** Test seams for `verifyCall`. */
-export type VerifyCallOverrides = {
+/** Test seams and chain-read options for `verifyCall`. */
+export type VerifyCallOverrides = ChainReadOptions & {
   getJobFacts?: VerifyDeps['getJobFacts'];
   sleep?: (ms: number) => Promise<void>;
 };
@@ -349,6 +534,9 @@ export type VerifyCallOverrides = {
  * The safe path: verify a `callAgent` result against chain — the committed answer is `result.r`,
  * the job ran in `agent`'s session on its model, with the receipt's session and worker, on `network`.
  * Waits for delivery (12 tries, 5s apart), then rethrows `JobNotDelivered`.
+ *
+ * With a single RPC (the default) that RPC is trusted. Pass two or more independently operated
+ * RPCs, ideally including your own node, to verify without trusting any one of them.
  */
 export async function verifyCall(
   agent: Agent,
@@ -358,7 +546,7 @@ export async function verifyCall(
   overrides: VerifyCallOverrides = {},
 ): Promise<VerifyResult> {
   const deps: VerifyDeps = {
-    getJobFacts: overrides.getJobFacts ?? verifyDeps(network, agent.endpoint, rpcUrls).getJobFacts,
+    getJobFacts: overrides.getJobFacts ?? verifyDeps(network, agent.endpoint, rpcUrls, overrides).getJobFacts,
     fetchR: answerFetcher(result.r),
   };
   const expect: VerifyExpect = {
