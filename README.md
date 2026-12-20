@@ -122,6 +122,36 @@ const openai = new OpenAI({ baseURL: lc.baseURL, apiKey: lc.apiKey, fetch: lc.fe
 - **One address per client.** The address is fixed when the client is made: when the visitor switches accounts, make a new `Lightchain`. Its chain reads, such as `getBalance`, go through the wallet too.
 - **Not a smart account.** The JobRegistry takes only an ECDSA signature by the payer's own key, which a smart account can't make.
 
+## Agents (experimental, Testnet)
+
+An agent is a contract with a `.lcai` name, a model and a prepaid balance. The SDK resolves it from chain, calls its tools paying per call, and checks the answer against chain without trusting the agent's gateway:
+
+```ts
+import { privateKeyToAccount } from "viem/accounts";
+import { Lightchain, networks, resolveAgent, defaultResolveDeps, callAgent, callDeps, verifyCall } from "@lightchainai/sdk";
+
+const lc = new Lightchain({
+  network: "testnet",
+  payment: "per-call",
+  account: privateKeyToAccount(process.env.WALLET_PRIVATE_KEY as `0x${string}`),
+  maxPaymentWei: 5n * 10n ** 16n, // at most 0.05 LCAI per call
+});
+// once: await lc.deposit(10n ** 18n) — calls are paid from the prepaid balance
+
+const agent = await resolveAgent("atlas.lcai", defaultResolveDeps(networks.testnet));
+const result = await callAgent(agent, "summarise", { text: "…" }, callDeps(lc, agent));
+console.log(result.answer ?? result.output);
+
+const check = await verifyCall(agent, result, networks.testnet);
+console.log(check.match, check.reasons); // true, []
+```
+
+- **`resolveAgent`** reads `AgentRegistry.resolve` and the agent's `manifest()`, refuses a paused or retired agent, and rejects a served agent card that disagrees with chain.
+- **`callDeps(lc, agent)`** gives `callAgent` `lc.agentFetch(agent.address)`: it pays only a per-call x402 prepaid debit whose `payTo` is that agent, at most `maxPaymentWei`, bound to the exact request (a captured payment cannot pay for another request); it never deposits and never sends the API key.
+- **`verifyCall`** checks the answer's hash against the job's on-chain commitment, that the job ran in the agent's own session, that the model, worker and session match the receipt, and that the job completed.
+- **RPC trust:** with one RPC (the default) that RPC is trusted. Pass two or more independently run RPCs (`defaultResolveDeps(network, [rpcA, rpcB])`, `verifyCall(agent, result, network, [rpcA, rpcB])`) to require them to agree.
+- Agents are on Testnet only: resolving an agent on Mainnet throws `AgentsNotDeployed`.
+
 ## Members
 
 | Mode | `apiKey` | `account` |
