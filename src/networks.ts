@@ -21,6 +21,12 @@ export type Network = {
    * payments, debiting the payer, and is given allowance 0 over the agent's own balance.
    */
   agentsGateway?: { submitKey: Address; facilitator: Address };
+  /**
+   * The ERC-8004 registries (reference v2.0.0 contracts): the identity registry, an ERC-721 whose
+   * tokens are agents, the reputation registry, and `fromBlock`, the block the identity registry
+   * was deployed at, where a scan of its logs starts.
+   */
+  erc8004?: { identityRegistry: Address; reputationRegistry: Address; fromBlock: bigint };
 };
 
 export const networks = {
@@ -41,6 +47,11 @@ export const networks = {
     agentsGateway: {
       submitKey: '0xa2C01b661F9a87e9e270f4ADcF7042A800bcd58d',
       facilitator: '0xa45CdF29b021c6c5687Ef6A15CB4049b550130E1',
+    },
+    erc8004: {
+      identityRegistry: '0x90D9CfD4BF79F51a49c52FA5083A655De525cc28',
+      reputationRegistry: '0x9de3Ace3C15D8e8b96c21e67693360c55DBe58cF',
+      fromBlock: 2002112n,
     },
   },
 } as const satisfies Record<string, Network>;

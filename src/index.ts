@@ -1,12 +1,18 @@
 export { jobRegistryAbi } from './abi.ts';
 export { agentFactoryAbi, agentOwnerAbi, agentRegistryAbi } from './agent-abi.ts';
 export {
+  agentIdentityTxs,
+  agentIdFromLogs,
+  type AgentIdentity,
+  type AgentIdentityOptions,
   type AgentPolicy,
   type AgentProfileInput,
   type AgentQuote,
   type AgentToolSpec,
   agentPolicy,
   agentProfile,
+  type AgentRef,
+  agentRegistrationUrl,
   agentSalt,
   type CreateAgentOptions,
   type CreatedAgent,
@@ -16,8 +22,11 @@ export {
   type EncodedTx,
   enableGateway,
   enableGatewayTxs,
+  findAgentIdentity,
+  type FoundIdentity,
   type GatewayTxs,
   quoteAgent,
+  registerAgentIdentity,
   revertReason,
 } from './create-agent.ts';
 export {

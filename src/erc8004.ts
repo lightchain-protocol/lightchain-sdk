@@ -21,9 +21,14 @@ import type { Network } from './networks.ts';
 // the reference IdentityRegistryUpgradeable / ReputationRegistryUpgradeable.
 
 export const identityRegistryAbi = parseAbi([
+  'function register(string agentURI) returns (uint256 agentId)',
+  'function transferFrom(address from, address to, uint256 tokenId)',
+  'function balanceOf(address owner) view returns (uint256)',
   'function ownerOf(uint256 tokenId) view returns (address)',
   'function tokenURI(uint256 tokenId) view returns (string)',
   'function isAuthorizedOrOwner(address spender, uint256 agentId) view returns (bool)',
+  'event Registered(uint256 indexed agentId, string agentURI, address indexed owner)',
+  'event Transfer(address indexed from, address indexed to, uint256 indexed tokenId)',
 ]);
 
 export const reputationRegistryAbi = parseAbi([

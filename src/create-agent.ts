@@ -10,6 +10,7 @@ import {
   http,
   isAddressEqual,
   keccak256,
+  type Log,
   parseAbi,
   parseEther,
   parseEventLogs,
@@ -20,6 +21,7 @@ import {
 } from 'viem';
 import { agentFactoryAbi, agentOwnerAbi, agentRegistryAbi } from './agent-abi.ts';
 import type { Lightchain } from './client.ts';
+import { identityRegistryAbi } from './erc8004.ts';
 import type { Network } from './networks.ts';
 
 /** A tool of an agent's profile: what the gateway lists over MCP, A2A and `/v1/call/<id>`. */
@@ -118,6 +120,10 @@ const revertAbi = parseAbi([
   'error IsPaused()',
   'error IsRetired()',
   'error InsufficientBalance(uint256 requested, uint256 available)',
+  'error ERC721InvalidReceiver(address receiver)',
+  'error ERC721IncorrectOwner(address sender, uint256 tokenId, address owner)',
+  'error ERC721InsufficientApproval(address operator, uint256 tokenId)',
+  'error ERC721NonexistentToken(uint256 tokenId)',
 ]);
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -371,4 +377,177 @@ export async function enableGateway(lc: Lightchain, agent: Address, o: EnableGat
     hashes.push(await lc.sendContract(tx.name, tx));
   }
   return { delegate: hashes[0], fund: hashes[1], facilitator: hashes[2] };
+}
+
+// ── ERC-8004 identity ──
+
+/** An agent by its `.lcai` label and its contract. */
+export type AgentRef = { label: string; address: Address };
+
+/** Where an agent's ERC-8004 token is: held by the agent (bound), or still by the owner that registered it. */
+export type FoundIdentity = { agentId: bigint; holder: 'agent' | 'owner' };
+
+export type AgentIdentityOptions = {
+  agent: AgentRef;
+  /** Default: the network's `erc8004.identityRegistry`; required where the network names none. */
+  identityRegistry?: Address;
+  /** Where the log scan starts. Default: the network's `erc8004.fromBlock`, else 0. */
+  fromBlock?: bigint;
+  /** Most blocks one `eth_getLogs` asks for. Default 10 000. */
+  logChunk?: bigint;
+  transport?: Transport;
+};
+
+export type AgentIdentity = { agentId: bigint; txs: { register?: Hex; transfer?: Hex } };
+
+const DEFAULT_LOG_CHUNK = 10_000n;
+
+function identityOf(network: Network, o: { identityRegistry?: Address; fromBlock?: bigint }): { registry: Address; fromBlock: bigint } {
+  const registry = o.identityRegistry ?? network.erc8004?.identityRegistry;
+  if (!registry) throw new Error(`no ERC-8004 identity registry is known on chain ${network.chainId}: give identityRegistry.`);
+  return { registry, fromBlock: o.fromBlock ?? network.erc8004?.fromBlock ?? 0n };
+}
+
+/**
+ * The URL of an agent's ERC-8004 registration file, which the gateway serves: its token's
+ * tokenURI must be exactly this for the gateway to list the token as the agent's binding.
+ */
+export function agentRegistrationUrl(network: Network, label: string): string {
+  if (!network.agentsDomain) throw new Error(`agents are not served on chain ${network.chainId}.`);
+  return `https://${label}.${network.agentsDomain}/.well-known/agent-registration.json`;
+}
+
+/**
+ * The owner transactions that give `agent` an ERC-8004 identity, in order: `register(uri)`, which
+ * mints the token to the sender (every register of the registry does), and, once `agentId` is
+ * known, `transferFrom(owner, agent, agentId)`. With `registered`, the token is already the
+ * owner's and only the transfer is left. One transaction cannot do both: the agent contract is no
+ * ERC721Receiver, so a register sent through its `execute` reverts in `_safeMint`.
+ */
+export function agentIdentityTxs(
+  network: Network,
+  o: { owner: Address; agent: AgentRef; agentId?: bigint; registered?: boolean; identityRegistry?: Address },
+): EncodedTx[] {
+  const { registry } = identityOf(network, o);
+  const uri = agentRegistrationUrl(network, o.agent.label);
+  if (o.registered && o.agentId === undefined) throw new Error('a registered token needs its agentId.');
+  const txs: EncodedTx[] = [];
+  if (!o.registered) {
+    txs.push({ name: 'register', to: registry, data: encodeFunctionData({ abi: identityRegistryAbi, functionName: 'register', args: [uri] }), value: 0n });
+  }
+  if (o.agentId !== undefined) {
+    txs.push({
+      name: 'transferFrom',
+      to: registry,
+      data: encodeFunctionData({ abi: identityRegistryAbi, functionName: 'transferFrom', args: [o.owner, o.agent.address, o.agentId] }),
+      value: 0n,
+    });
+  }
+  return txs;
+}
+
+/**
+ * The agentId a register transaction got, from its receipt's logs: the registry's `Registered`
+ * event (by `owner` when given), else its ERC-721 mint `Transfer`. Not predicted from an eth_call
+ * beforehand: another registration may land first.
+ */
+export function agentIdFromLogs(logs: readonly Log[], identityRegistry: Address, owner?: Address): bigint {
+  const ours = logs.filter((l) => isAddressEqual(l.address, identityRegistry));
+  const events = parseEventLogs({ abi: identityRegistryAbi, logs: ours as Log[] });
+  for (const e of events) {
+    if (e.eventName === 'Registered' && (!owner || isAddressEqual(e.args.owner, owner))) return e.args.agentId;
+  }
+  for (const e of events) {
+    if (e.eventName === 'Transfer' && e.args.from === zeroAddress && (!owner || isAddressEqual(e.args.to, owner))) return e.args.tokenId;
+  }
+  throw new Error(`no Registered event of ${identityRegistry} in the logs.`);
+}
+
+/**
+ * The ERC-8004 token bound to `agent`: one whose tokenURI is the agent's registration file, held
+ * by the agent ("agent"), or else still by `owner` ("owner", a register whose transfer did not
+ * happen), lowest agentId first; null when there is none. Holders with no token at all are not
+ * scanned for; the others' incoming Transfer logs are, from `fromBlock` in `logChunk` steps, and
+ * every candidate is then checked against the chain now.
+ */
+export async function findAgentIdentity(
+  network: Network,
+  o: Omit<AgentIdentityOptions, 'agent'> & { agent: AgentRef; owner?: Address },
+): Promise<FoundIdentity | null> {
+  const { registry, fromBlock } = identityOf(network, o);
+  const uri = agentRegistrationUrl(network, o.agent.label);
+  const c = publicClient(network, o.transport);
+  const holders = [o.agent.address, ...(o.owner ? [o.owner] : [])];
+  const balances = await Promise.all(
+    holders.map((h) => c.readContract({ address: registry, abi: identityRegistryAbi, functionName: 'balanceOf', args: [h] })),
+  );
+  const holding = holders.filter((_, i) => balances[i] > 0n);
+  if (holding.length === 0) return null;
+
+  const chunk = o.logChunk ?? DEFAULT_LOG_CHUNK;
+  if (chunk <= 0n) throw new Error('logChunk is a number of blocks, more than 0.');
+  const head = await c.getBlockNumber();
+  const transfer = identityRegistryAbi.find((x) => x.type === 'event' && x.name === 'Transfer')!;
+  const ids = new Set<bigint>();
+  for (let from = fromBlock; from <= head; from += chunk) {
+    const to = from + chunk - 1n < head ? from + chunk - 1n : head;
+    const logs = await c.getLogs({ address: registry, event: transfer, args: { to: holding }, fromBlock: from, toBlock: to });
+    for (const l of logs) if (l.args.tokenId !== undefined) ids.add(l.args.tokenId);
+  }
+
+  const found: Record<'agent' | 'owner', bigint | undefined> = { agent: undefined, owner: undefined };
+  for (const id of [...ids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+    const [owner, tokenURI] = await Promise.all([
+      c.readContract({ address: registry, abi: identityRegistryAbi, functionName: 'ownerOf', args: [id] }),
+      c.readContract({ address: registry, abi: identityRegistryAbi, functionName: 'tokenURI', args: [id] }),
+    ]);
+    if (tokenURI !== uri) continue;
+    if (isAddressEqual(owner, o.agent.address)) return { agentId: id, holder: 'agent' };
+    if (o.owner && isAddressEqual(owner, o.owner)) found.owner ??= id;
+  }
+  return found.owner === undefined ? null : { agentId: found.owner, holder: 'owner' };
+}
+
+/**
+ * Gives `agent` its ERC-8004 identity from `lc`'s account (the agent's owner), so the gateway
+ * lists the token in the agent's registration file: `register(<registration file URL>)`, the
+ * agentId read from the receipt, then `transferFrom(owner, agent, agentId)`, each simulated
+ * before it is sent. Idempotent: a token the agent already holds is returned with no
+ * transaction; one the owner registered on an unfinished run is only transferred. Refuses where
+ * the network names no identity registry and none is given, and when the label is another agent.
+ */
+export async function registerAgentIdentity(lc: Lightchain, o: AgentIdentityOptions): Promise<AgentIdentity> {
+  const owner = lc.address;
+  if (!owner) throw new Error('registerAgentIdentity needs account: the wallet that owns the agent.');
+  const network = lc.network;
+  const { registry } = identityOf(network, o);
+  const { label, address: agent } = o.agent;
+  const c = publicClient(network, o.transport);
+  if (network.agentRegistry) {
+    const [, resolved] = await c.readContract({ address: network.agentRegistry, abi: agentRegistryAbi, functionName: 'resolve', args: [label] });
+    if (!isAddressEqual(resolved, agent)) throw new Error(`${label}.lcai resolves to ${resolved}, not ${agent}.`);
+  }
+
+  const found = await findAgentIdentity(network, { ...o, owner });
+  if (found?.holder === 'agent') return { agentId: found.agentId, txs: {} };
+
+  const txs: AgentIdentity['txs'] = {};
+  let agentId: bigint;
+  if (found) {
+    agentId = found.agentId;
+  } else {
+    const [register] = agentIdentityTxs(network, { owner, agent: o.agent, identityRegistry: registry });
+    await simulate(c, owner, register);
+    txs.register = await lc.sendContract('register', register);
+    const receipt = await c.getTransactionReceipt({ hash: txs.register });
+    agentId = agentIdFromLogs(receipt.logs, registry, owner);
+  }
+  const [transfer] = agentIdentityTxs(network, { owner, agent: o.agent, agentId, registered: true, identityRegistry: registry });
+  try {
+    await simulate(c, owner, transfer);
+  } catch (e) {
+    throw new Error(`${(e as Error).message} (agentId ${agentId} is registered to ${owner}; run again to transfer it)`);
+  }
+  txs.transfer = await lc.sendContract('transferFrom', transfer);
+  return { agentId, txs };
 }
