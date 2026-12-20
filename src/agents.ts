@@ -96,7 +96,7 @@ export function defaultResolveDeps(network: Network, rpcUrls?: string[]): Resolv
   };
 }
 
-export type CallResult = { output: unknown; answer?: string; valid: boolean; job: LightchainJob };
+export type CallResult = { output: unknown; answer?: string; r: string; valid: boolean; job: LightchainJob };
 export type CallDeps = { fetch: typeof fetch };
 
 /** The arguments do not match the tool's input schema. */
@@ -140,12 +140,14 @@ export async function callAgent(agent: Agent, toolId: string, args: unknown, dep
   const body = (await res.json()) as {
     output?: unknown;
     answer?: string;
+    r: string;
     valid?: boolean;
     receipt: { jobId: string; sessionId: string; txHash: LightchainJob['tx_hash']; worker: LightchainJob['worker'] };
   };
   return {
     output: body.output ?? body.answer,
     answer: body.answer,
+    r: body.r,
     valid: !!body.valid,
     job: {
       job_id: body.receipt.jobId,
@@ -167,23 +169,37 @@ export type VerifyResult = { match: boolean; commitment: Hex; computed: Hex; del
 export class JobNotDelivered extends Error {}
 
 export type VerifyDeps = {
-  getCommitment(jobId: string): Promise<{ responseBlobHash: Hex; delivered: boolean }>;
+  getCommitment(jobId: string): Promise<{ commitment: Hex; delivered: boolean }>;
   fetchR(jobId: string): Promise<string>;
 };
 
-// NOTE: unconfirmed against a live job — see plan Task 6; gated integration validates this
+// Matches the gateway's devnet assertion: responseCiphertextHash == keccak256(toHex(r)).
 export function hashAnswer(r: string): Hex {
   return keccak256(toBytes(r));
 }
 
+/** Convenience: verify against an answer already in hand, e.g. `CallResult.r`. */
+export function answerFetcher(r: string): VerifyDeps['fetchR'] {
+  return async () => r;
+}
+
+export function commitmentOf(job: { responseCiphertextHash: Hex; responseBlobHash: Hex }): {
+  commitment: Hex;
+  delivered: boolean;
+} {
+  // responseCiphertextHash commits to keccak256(R) for public-output jobs; responseBlobHash is an EIP-4844 versioned hash.
+  const commitment = job.responseCiphertextHash;
+  return { commitment, delivered: commitment !== `0x${'0'.repeat(64)}` };
+}
+
 export async function verifyJob(jobId: string, deps: VerifyDeps): Promise<VerifyResult> {
-  const { responseBlobHash, delivered } = await deps.getCommitment(jobId);
+  const { commitment, delivered } = await deps.getCommitment(jobId);
   if (!delivered) throw new JobNotDelivered(`job ${jobId} has no delivered answer yet`);
   const r = await deps.fetchR(jobId);
   const computed = hashAnswer(r);
   return {
-    match: computed.toLowerCase() === responseBlobHash.toLowerCase(),
-    commitment: responseBlobHash,
+    match: computed.toLowerCase() === commitment.toLowerCase(),
+    commitment,
     computed,
     delivered: true,
   };
@@ -199,8 +215,7 @@ export function verifyDeps(network: Network, endpoint: string, rpcUrls?: string[
         functionName: 'getJob',
         args: [BigInt(jobId)],
       });
-      const responseBlobHash = job.responseBlobHash;
-      return { responseBlobHash, delivered: responseBlobHash !== `0x${'0'.repeat(64)}` };
+      return commitmentOf(job);
     },
     // NOTE: depends on the gateway /v1/jobs endpoint (not yet deployed) — see plan Task 9
     async fetchR(jobId) {

@@ -50,6 +50,7 @@ test('happy path', async () => {
   });
   const r = await callAgent(agent, 'summarise', { text: 'hello' }, { fetch: f });
   assert.equal(r.output, 'a summary');
+  assert.equal(r.r, '...');
   assert.equal(r.job.job_id, '0xjob');
   assert.equal(r.job.tx_hash, '0xtx');
   assert.equal(calls[0][0], 'https://atlas.agents.testnet.lightchain.ai/v1/call/summarise');

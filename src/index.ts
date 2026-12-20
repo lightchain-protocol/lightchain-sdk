@@ -24,6 +24,7 @@ export {
   defaultResolveDeps,
   type ResolveDeps,
   resolveAgent,
+  answerFetcher,
   hashAnswer,
   JobNotDelivered,
   type VerifyDeps,
