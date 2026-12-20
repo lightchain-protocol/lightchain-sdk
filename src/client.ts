@@ -127,6 +127,12 @@ type X402Accept = {
 /** A /v1 402 body: OpenAI's error, with the ways to pay in `accepts`. */
 type PaymentRequired = { error?: { message?: string; code?: string; accepts?: (DelegateAccept | X402Accept)[] } };
 
+/**
+ * How one fetch may pay a 402: the way (`delegate` deposits, `per-call` signs)
+ * and, for an agent's gateway, the only payTo it may sign for.
+ */
+type PayPolicy = { scheme: 'delegate' | 'per-call'; payTo?: Address };
+
 /** LightChain's x402 scheme, prepaid-debit: its EIP-712 domain and type. */
 const X402_SCHEME = 'prepaid-debit';
 const DEBIT_DOMAIN = { name: 'LightChain JobRegistry', version: '1' } as const;
@@ -277,10 +283,26 @@ export class Lightchain {
    * lands deposit more than one of them needs. It stays in the wallet's
    * prepaid balance.
    */
-  fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+  fetch = (input: string | URL | Request, init?: RequestInit): Promise<Response> =>
+    this.#payingFetch(input, init, { scheme: this.#payment });
+
+  /** A fetch for calling one agent's gateway. It never sends the API key, never makes a delegate deposit, and pays a 402 only with a per-call x402 prepaid-debit whose payTo is `agent`, capped by maxPaymentWei. Any other 402 is returned unpaid. */
+  agentFetch(agent: Address): typeof fetch {
+    if (typeof agent !== 'string' || !isAddress(agent)) throw new Error(`agentFetch needs the agent's address, not ${agent}.`);
+    const policy: PayPolicy = { scheme: 'per-call', payTo: agent };
+    return (input, init) => this.#payingFetch(input as string | URL | Request, init, policy);
+  }
+
+  /**
+   * `fetch`, under a policy: which way a 402 may be paid and, for an agent's
+   * gateway (`payTo` set), whom it may pay. With `payTo`, no request carries
+   * an Authorization header, and a payment to anyone else is refused.
+   */
+  async #payingFetch(input: string | URL | Request, init: RequestInit | undefined, policy: PayPolicy): Promise<Response> {
+    const agent = policy.payTo;
     // init's headers replace a Request's own, so this sets the key, or drops it, either way.
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-    if (this.#keyless) headers.delete('authorization');
+    if (this.#keyless || agent) headers.delete('authorization');
     // The key goes to the network's API, never to another host this fetch is pointed at.
     else if (new URL(input instanceof Request ? input.url : input).origin === new URL(this.baseURL).origin) {
       headers.set('authorization', `Bearer ${this.#apiKey}`);
@@ -292,7 +314,7 @@ export class Lightchain {
     // No account, nothing to pay with: the 402 goes to the caller, and a human tops up in the chat.
     if (response.status !== 402 || !wallet) return response;
     const body = (await response.clone().json().catch(() => null)) as PaymentRequired | null;
-    const perCall = this.#payment === 'per-call';
+    const perCall = policy.scheme === 'per-call';
     const accepts = body?.error?.accepts ?? [];
     const accept = accepts.find((a) => a?.scheme === (perCall ? X402_SCHEME : 'delegate'));
     // In per-call mode a 402 that only offers the delegate way is a missing payment too: say why it stays unpaid.
@@ -300,9 +322,14 @@ export class Lightchain {
     await response.body?.cancel();
     let payment = '';
     try {
-      if (!accept) throw new Error('payment is "per-call", and the 402 offers no prepaid-debit payment.');
-      if (perCall) payment = await this.#signPayment(wallet, accept as X402Accept);
-      else {
+      if (!accept) {
+        throw new Error(agent ? "the agent's 402 offers no prepaid-debit payment." : 'payment is "per-call", and the 402 offers no prepaid-debit payment.');
+      }
+      if (perCall) {
+        const { payTo } = accept as X402Accept;
+        if (agent && !sameAddress(payTo, agent)) throw new Error(`the 402 pays ${payTo}, not the agent ${agent}.`);
+        payment = await this.#signPayment(wallet, accept as X402Accept);
+      } else {
         const deposit = this.#checkDelegateOffer(wallet.account, accept as DelegateAccept);
         const hash = await this.depositAndAuthorize(deposit.delegate, deposit.value);
         this.#onDeposit?.({ hash, ...deposit });
@@ -323,7 +350,7 @@ export class Lightchain {
     const settled = settlementOf(paid);
     if (settled) this.#onPayment?.(settled);
     return paid;
-  };
+  }
 
   /**
    * Sends JobRegistry.depositAndAuthorize(delegate) with `value`: adds it to

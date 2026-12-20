@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { type Agent, AgentCallError, callAgent, InvalidArguments } from '../src/agents.ts';
+import { type Agent, AgentCallError, callAgent, callDeps, InvalidArguments } from '../src/agents.ts';
+import { Lightchain } from '../src/client.ts';
 
 const agent = {
   address: '0x0000000000000000000000000000000000000001',
@@ -122,4 +123,22 @@ test('non-string r is an AgentCallError', async () => {
 test('r that is not JSON is an AgentCallError', async () => {
   const { f } = ok({ r: 'not json', receipt });
   await rejectsWith(callAgent(agent, 'summarise', { text: 'a' }, { fetch: f }), 200);
+});
+
+test('callDeps(lc, agent): callAgent goes out through the agent-pinned fetch, with no API key', async () => {
+  const sent: Request[] = [];
+  const lc = new Lightchain({
+    network: 'testnet',
+    apiKey: 'lcai_test',
+    fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+      sent.push(new Request(input, init));
+      return Response.json({ r: R, receipt });
+    }) as typeof fetch,
+  });
+
+  const r = await callAgent(agent, 'summarise', { text: 'a' }, callDeps(lc, agent));
+
+  assert.equal(r.r, R);
+  assert.equal(sent[0].url, 'https://atlas.agents.testnet.lightchain.ai/v1/call/summarise');
+  assert.equal(sent[0].headers.get('authorization'), null);
 });

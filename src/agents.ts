@@ -284,7 +284,13 @@ export class AgentCallError extends Error {
   }
 }
 
-/** Call a tool on an agent through its endpoint; a 402 is paid by `deps.fetch`. */
+/**
+ * Call a tool on an agent through its endpoint; a 402 is paid by `deps.fetch`.
+ * Pass `callDeps(lc, agent)`: its fetch pays only a per-call x402 debit to this
+ * agent, within maxPaymentWei, and never sends the API key. The agent's gateway
+ * is untrusted: giving it a general-purpose paying fetch (such as `lc.fetch`)
+ * lets it ask for a delegate deposit, or a payment to anyone, and be paid.
+ */
 export async function callAgent(agent: Agent, toolId: string, args: unknown, deps: CallDeps): Promise<CallResult> {
   const tool = agent.tools.find((t) => t.id === toolId);
   if (!tool) throw new Error(`unknown tool: ${toolId}`);
@@ -383,9 +389,9 @@ export function answerOf(r: string): Answer {
   };
 }
 
-/** The deps `callAgent` needs, from a client: its paying fetch. */
-export function callDeps(lc: Lightchain): CallDeps {
-  return { fetch: lc.fetch };
+/** The deps `callAgent` needs to call `agent`, from a client: its fetch pinned to that agent (`lc.agentFetch`). */
+export function callDeps(lc: Lightchain, agent: Agent): CallDeps {
+  return { fetch: lc.agentFetch(agent.address) };
 }
 
 /** What chain says about a job and the session it ran in. */
