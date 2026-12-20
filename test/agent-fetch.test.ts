@@ -374,3 +374,142 @@ test('lc.fetch ignores requestDigest: public fetch is unchanged', async () => {
   assert.equal(paymentOf(http.sent[1]).payload.requestBinding, undefined);
   http.done();
 });
+
+// ---- the agent gateway's 402: top-level accepts and the x402 PAYMENT-REQUIRED header ----
+
+const b64json = (o: unknown) => Buffer.from(JSON.stringify(o)).toString('base64');
+/** The gateway's own offer: payTo the agent, bound to the request, naming the facilitator. */
+const gatewayOffer = bound(bindingVector.requestDigest);
+
+/** Byte-for-byte what the gateway's paymentRequired() sends (lightchain-agents gateway/src/x402.ts). */
+function gatewayRequired(
+  opts: { body?: object[] | null; header?: object[] | string | null; error?: string } = {},
+): Exchange {
+  const error = opts.error ?? 'payment_required';
+  const bodyAccepts = opts.body === undefined ? [gatewayOffer] : opts.body;
+  const headerAccepts = opts.header === undefined ? [gatewayOffer] : opts.header;
+  const headers: Record<string, string> = {};
+  if (typeof headerAccepts === 'string') headers['payment-required'] = headerAccepts;
+  else if (headerAccepts) headers['payment-required'] = b64json({ x402Version: 2, error, resource: { url: callUrl }, accepts: headerAccepts });
+  return {
+    method: 'POST',
+    path,
+    status: 402,
+    headers,
+    ...(bodyAccepts && { body: { error, retryable: false, accepts: bodyAccepts } }),
+  };
+}
+
+const refusalOf = async (response: Response) => (await response.json()) as { error: unknown; message?: string };
+
+test('agentFetch gateway: pays the gateway 402 (top-level accepts + PAYMENT-REQUIRED) and retries with PAYMENT-SIGNATURE', async () => {
+  const settlement = { success: true, transaction: `0x${'cd'.repeat(32)}`, network: 'eip155:8200', amount: requirements.amount };
+  const settled = { ...answered, headers: { 'payment-response': b64json(settlement) } };
+  const payments: Payment[] = [];
+  const { http, rpc, lc } = perCall([gatewayRequired(), settled], { onPayment: (p) => payments.push(p) });
+
+  const response = await lc.agentFetch(agent)(callUrl, request);
+
+  assert.equal(response.status, 200);
+  assert.equal(http.sent.length, 2);
+  assert.equal(http.sent[0].headers.get('payment-signature'), null);
+  const payment = paymentOf(http.sent[1]);
+  assert.equal(payment.payload.authorization.payTo, agent);
+  assert.equal(payment.payload.authorization.facilitator, requirements.extra.facilitatorAddress);
+  await assertBound(payment, bindingVector.requestDigest as Hex);
+  assert.deepEqual(payment.accepted, gatewayOffer);
+  assert.deepEqual(rpc.sent, []);
+  assert.deepEqual(payments, [{ hash: settlement.transaction, amount: fee }]);
+  http.done();
+});
+
+test('agentFetch gateway: a header-only 402 (empty body) is paid', async () => {
+  const { http, lc } = perCall([gatewayRequired({ body: null }), answered]);
+  const response = await lc.agentFetch(agent)(callUrl, request);
+  assert.equal(response.status, 200);
+  await assertBound(paymentOf(http.sent[1]), bindingVector.requestDigest as Hex);
+  http.done();
+});
+
+test('agentFetch gateway: a body-only 402 with top-level accepts is paid', async () => {
+  const { http, lc } = perCall([gatewayRequired({ header: null }), answered]);
+  const response = await lc.agentFetch(agent)(callUrl, request);
+  assert.equal(response.status, 200);
+  assert.equal(paymentOf(http.sent[1]).payload.authorization.payTo, agent);
+  http.done();
+});
+
+test('agentFetch gateway: header and body that disagree on the offer are not paid', async () => {
+  const { http, rpc, lc } = perCall([gatewayRequired({ header: [{ ...gatewayOffer, payTo: other }] })], {
+    onPayment: () => assert.fail('no payment'),
+  });
+  const response = await lc.agentFetch(agent)(callUrl, request);
+  assert.equal(response.status, 402);
+  const refused = await refusalOf(response);
+  assert.equal(refused.error, 'payment_required');
+  assert.equal(refused.message, "Not paid by the SDK: the 402's header and body disagree.");
+  assert.equal(http.sent.length, 1, 'nothing signed, not sent again');
+  assert.deepEqual(rpc.sent, []);
+  http.done();
+});
+
+test('agentFetch gateway: offers that differ only in key order agree', async () => {
+  const reordered = Object.fromEntries(Object.entries(gatewayOffer).reverse());
+  const { http, lc } = perCall([gatewayRequired({ header: [reordered] }), answered]);
+  const response = await lc.agentFetch(agent)(callUrl, request);
+  assert.equal(response.status, 200);
+  http.done();
+});
+
+test('agentFetch gateway: a malformed header with a good body is paid from the body', async () => {
+  for (const header of ['%%% not base64', b64json('nope').slice(0, -3), Buffer.from('{not json').toString('base64'), b64json({ accepts: 'x' }), b64json({ accepts: [] }), b64json({ accepts: [1, 'a'] })]) {
+    const { http, lc } = perCall([gatewayRequired({ header }), answered]);
+    const response = await lc.agentFetch(agent)(callUrl, request);
+    assert.equal(response.status, 200, `header ${header}`);
+    assert.equal(paymentOf(http.sent[1]).payload.authorization.payTo, agent);
+    http.done();
+  }
+});
+
+test('agentFetch gateway: a refusal of a body with a string error does not crash', async () => {
+  const { http, lc } = perCall([gatewayRequired({ body: [{ ...gatewayOffer, payTo: other }], header: null, error: 'payment_invalid' })]);
+  const response = await lc.agentFetch(agent)(callUrl, request);
+  assert.equal(response.status, 402);
+  const refused = await refusalOf(response);
+  assert.equal(refused.error, 'payment_invalid');
+  assert.match(refused.message!, new RegExp(`^Not paid by the SDK: the 402 pays ${other}, not the agent ${agent}\\.`));
+  http.done();
+});
+
+test('agentFetch gateway: a header-only refusal (no body) does not crash', async () => {
+  const { http, lc } = perCall([gatewayRequired({ body: null, header: [{ ...gatewayOffer, payTo: other }] })]);
+  const response = await lc.agentFetch(agent)(callUrl, request);
+  assert.equal(response.status, 402);
+  assert.match(await messageOf(response), /^Not paid by the SDK: the 402 pays/);
+  http.done();
+});
+
+test('agentFetch gateway: the Developer API shape (error.accepts) still works', async () => {
+  const { http, lc } = perCall([agentRequired([gatewayOffer]), answered]);
+  const response = await lc.agentFetch(agent)(callUrl, request);
+  assert.equal(response.status, 200);
+  await assertBound(paymentOf(http.sent[1]), bindingVector.requestDigest as Hex);
+  http.done();
+});
+
+test('lc.fetch does not read the PAYMENT-REQUIRED header or top-level accepts', async () => {
+  const http = replayHttp([{ ...gatewayRequired(), path: '/v1/chat/completions' }]);
+  const lc = new Lightchain({
+    network: 'testnet',
+    payment: 'per-call',
+    apiKey: 'lcai_test',
+    account: privateKeyToAccount(payerKey),
+    maxPaymentWei: 10n ** 18n,
+    fetch: http.fetch,
+    transport: replayRpc([]).transport,
+  });
+  const response = await lc.fetch(`${lc.baseURL}/chat/completions`, request);
+  assert.equal(response.status, 402);
+  assert.equal(http.sent.length, 1);
+  http.done();
+});

@@ -18,6 +18,7 @@ import {
 } from 'viem';
 import { jobRegistryAbi } from './abi.ts';
 import { type Network, networks } from './networks.ts';
+import { canonicalJson } from './quorum.ts';
 import { bindingNonce, boundToolId, randomSalt, requestDigestOf } from './request-binding.ts';
 
 export type LightchainOptions = {
@@ -131,6 +132,52 @@ type Binding = { nonce: Hex; salt: Hex };
 
 /** A /v1 402 body: OpenAI's error, with the ways to pay in `accepts`. */
 type PaymentRequired = { error?: { message?: string; code?: string; accepts?: (DelegateAccept | X402Accept)[] } };
+
+/** An agent gateway's 402 body: `error` is a string reason, the ways to pay are top-level `accepts`. */
+type GatewayPaymentRequired = { error?: unknown; message?: unknown; accepts?: unknown };
+
+/** A non-empty array of objects, or undefined. */
+const offersIn = (value: unknown): (DelegateAccept | X402Accept)[] | undefined =>
+  Array.isArray(value) && value.length > 0 && value.every((a) => a !== null && typeof a === 'object' && !Array.isArray(a))
+    ? (value as (DelegateAccept | X402Accept)[])
+    : undefined;
+
+/** The offers of an x402 PAYMENT-REQUIRED header (base64 JSON), or undefined when it is missing or malformed. */
+function headerOffers(response: Response) {
+  const header = response.headers.get('payment-required');
+  if (!header) return undefined;
+  try {
+    return offersIn((JSON.parse(fromBase64(header.trim())) as { accepts?: unknown } | null)?.accepts);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * An agent's 402 offers, from the PAYMENT-REQUIRED header, else the body's
+ * top-level `accepts`, else its `error.accepts`. `disagree` when the header and
+ * the body both offer and their prepaid-debit offers differ.
+ */
+function agentOffers(response: Response, body: unknown) {
+  const b = (body !== null && typeof body === 'object' ? body : {}) as GatewayPaymentRequired & PaymentRequired;
+  const fromHeader = headerOffers(response);
+  const fromBody = offersIn(b.accepts) ?? offersIn(typeof b.error === 'object' ? b.error?.accepts : undefined);
+  const debit = (offers?: (DelegateAccept | X402Accept)[]) => canonicalJson(offers?.find((a) => a.scheme === X402_SCHEME) ?? null);
+  const disagree = !!fromHeader && !!fromBody && debit(fromHeader) !== debit(fromBody);
+  return { accepts: fromHeader ?? fromBody ?? [], disagree };
+}
+
+/** A 402 body with "Not paid by the SDK: …" in its message, whichever shape the body has. */
+function refusalBody(body: unknown, reason: string): object {
+  const b = body !== null && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+  const error = b.error;
+  if (error !== null && typeof error === 'object' && !Array.isArray(error)) {
+    const { message } = error as { message?: unknown };
+    return { ...b, error: { ...error, message: `Not paid by the SDK: ${reason} ${typeof message === 'string' ? message : ''}`.trim() } };
+  }
+  if (error === undefined && !('message' in b)) return { ...b, error: { message: `Not paid by the SDK: ${reason}` } };
+  return { ...b, message: `Not paid by the SDK: ${reason}` };
+}
 
 /**
  * How one fetch may pay a 402: the way (`delegate` deposits, `per-call` signs)
@@ -326,13 +373,16 @@ export class Lightchain {
     if (response.status !== 402 || !wallet) return response;
     const body = (await response.clone().json().catch(() => null)) as PaymentRequired | null;
     const perCall = policy.scheme === 'per-call';
-    const accepts = body?.error?.accepts ?? [];
+    // An agent's gateway sends x402's PAYMENT-REQUIRED header and top-level accepts; the API, OpenAI's error.accepts.
+    const offers = agent ? agentOffers(response, body) : { accepts: body?.error?.accepts ?? [], disagree: false };
+    const { accepts } = offers;
     const accept = accepts.find((a) => a?.scheme === (perCall ? X402_SCHEME : 'delegate'));
     // In per-call mode a 402 that only offers the delegate way is a missing payment too: say why it stays unpaid.
-    if (!accept && !(perCall && accepts.some((a) => a?.scheme === 'delegate'))) return response;
+    if (!accept && !offers.disagree && !(perCall && accepts.some((a) => a?.scheme === 'delegate'))) return response;
     await response.body?.cancel();
     let payment = '';
     try {
+      if (offers.disagree) throw new Error("the 402's header and body disagree.");
       if (!accept) {
         throw new Error(agent ? "the agent's 402 offers no prepaid-debit payment." : 'payment is "per-call", and the 402 offers no prepaid-debit payment.');
       }
@@ -351,7 +401,9 @@ export class Lightchain {
       }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      const refused = { ...body, error: { ...body!.error, message: `Not paid by the SDK: ${reason} ${body!.error!.message ?? ''}`.trim() } };
+      const refused = agent
+        ? refusalBody(body, reason)
+        : { ...body, error: { ...body!.error, message: `Not paid by the SDK: ${reason} ${body!.error!.message ?? ''}`.trim() } };
       const headers = new Headers(response.headers);
       headers.delete('content-length');
       return new Response(JSON.stringify(refused), { status: 402, headers });
