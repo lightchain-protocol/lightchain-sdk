@@ -152,6 +152,27 @@ console.log(check.match, check.reasons); // true, []
 - **RPC trust:** with one RPC (the default) that RPC is trusted. Pass two or more independently run RPCs (`defaultResolveDeps(network, [rpcA, rpcB])`, `verifyCall(agent, result, network, [rpcA, rpcB])`) to require them to agree.
 - Agents are on Testnet only: resolving an agent on Mainnet throws `AgentsNotDeployed`.
 
+### ERC-8004 reputation (testnet)
+
+An agent registered on an ERC-8004 identity registry can be rated by the wallets that paid it. `giveFeedback` sends `ReputationRegistry.giveFeedback` from `lc`'s account (which must be the payer) with a `data:application/json;base64,` feedback file whose `proofOfPayment` is the x402 settlement, and its keccak256 as `feedbackHash`:
+
+```ts
+import { giveFeedback, paymentOf, readReputation } from "@lightchainai/sdk";
+
+let settlement; // from the Lightchain option onPayment: (p) => { settlement = p }
+const result = await callAgent(agent, "summarise", { text: "…" }, callDeps(lc, agent));
+await giveFeedback(lc, {
+  reputationRegistry, identityRegistry, agentId: 22n, // the deployment's addresses and the agent's id
+  value: 90, valueDecimals: 0, tag1: "starred",
+  payment: paymentOf(result, settlement, lc.address!),
+});
+const { count, summaryValue, summaryValueDecimals } = await readReputation(networks.testnet, {
+  reputationRegistry, agentId: 22n, clients: [lc.address!],
+});
+```
+
+The registry addresses are parameters, not part of `networks`: pass the ones the deployment publishes. `getSummary` sums only the `clients` you name; count a client only if its `proofOfPayment.txHash` is a real settlement to the agent. The agent's gateway serves its registration file at `https://<label>.<agentsDomain>/.well-known/agent-registration.json`.
+
 ## Members
 
 | Mode | `apiKey` | `account` |
@@ -169,6 +190,7 @@ The constructor throws on any other combination, and on an option the mode would
 | `getBalance(delegate?)` | The account's prepaid balance; with `delegate`, also whether it is authorized and its remaining allowance. Needs `account`. |
 | `deposit(value)` | Adds `value` to the account's prepaid balance and authorizes nobody: what per-call payments pay from. Needs `account`. |
 | `depositAndAuthorize(delegate, value)` | Adds `value` to the balance, authorizes `delegate` (the API's signer) and raises its allowance by `value`. Needs `account`. |
+| `sendContract(name, { to, data, value? })` | Sends an encoded contract call from the account, after any earlier transaction of this client; resolves with the hash once it succeeded. Needs `account`. |
 | `address`, `network` | The account's address, if any, and the endpoints in use. |
 
 `deposit` and `depositAndAuthorize` resolve with the transaction hash once it succeeded on chain.

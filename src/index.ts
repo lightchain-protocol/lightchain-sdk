@@ -7,6 +7,20 @@ export {
   type LightchainOptions,
   type Payment,
 } from './client.ts';
+export {
+  type FeedbackFileInput,
+  type FeedbackPayment,
+  feedbackFile,
+  feedbackUri,
+  type GiveFeedback,
+  giveFeedback,
+  identityRegistryAbi,
+  parseFeedbackUri,
+  paymentOf,
+  type ReputationSummary,
+  readReputation,
+  reputationRegistryAbi,
+} from './erc8004.ts';
 export { type Network, networks } from './networks.ts';
 export { type BoundRequest, bindingNonce, requestDigestOf } from './request-binding.ts';
 export {

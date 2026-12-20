@@ -440,6 +440,16 @@ export class Lightchain {
     return this.#send('deposit', (wallet) => wallet.writeContract({ ...this.#registry, functionName: 'deposit', value }));
   }
 
+  /**
+   * Sends a contract call (`data`, already encoded) to `to` from the account,
+   * after any transaction this client sent before it, and resolves with its
+   * hash once it succeeded on chain. `name` labels the errors. Without an
+   * account it rejects and sends nothing.
+   */
+  sendContract(name: string, tx: { to: Address; data: Hex; value?: bigint }): Promise<Hex> {
+    return this.#send(name, (wallet) => wallet.sendTransaction({ to: tx.to, data: tx.data, value: tx.value ?? 0n }));
+  }
+
   /** Sends a transaction once the one before it is done, and waits for it to succeed. */
   #send(name: string, write: (wallet: WalletClient<Transport, Chain, Signer>) => Promise<Hex>): Promise<Hex> {
     const wallet = this.#walletClient;
