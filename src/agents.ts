@@ -1,5 +1,6 @@
 import { type Address, createPublicClient, type Hex, http, zeroAddress } from 'viem';
 import { agentContractAbi, agentRegistryAbi } from './agent-abi.ts';
+import type { Lightchain, LightchainJob } from './client.ts';
 import type { Network } from './networks.ts';
 import { cardsEqual, type LiveState, renderCard, type Tool, toolsOf } from './render-card.ts';
 
@@ -93,4 +94,69 @@ export function defaultResolveDeps(network: Network, rpcUrls?: string[]): Resolv
     fetchCard: async (ep) => (await fetch(`${ep}/.well-known/agent-card.json`)).json(),
     endpointFor: (label) => `https://${label}.${network.agentsDomain}`,
   };
+}
+
+export type CallResult = { output: unknown; answer?: string; valid: boolean; job: LightchainJob };
+export type CallDeps = { fetch: typeof fetch };
+
+/** The arguments do not match the tool's input schema. */
+export class InvalidArguments extends Error {
+  readonly details?: unknown;
+  constructor(details?: unknown) {
+    super('arguments do not match the tool input schema');
+    this.details = details;
+  }
+}
+/** The agent's gateway answered with an error. */
+export class AgentCallError extends Error {
+  readonly status: number;
+  readonly body: unknown;
+  constructor(status: number, body: unknown) {
+    super('agent call failed');
+    this.status = status;
+    this.body = body;
+  }
+}
+
+/** Call a tool on an agent through its endpoint; a 402 is paid by `deps.fetch`. */
+export async function callAgent(agent: Agent, toolId: string, args: unknown, deps: CallDeps): Promise<CallResult> {
+  const tool = agent.tools.find((t) => t.id === toolId);
+  if (!tool) throw new Error(`unknown tool: ${toolId}`);
+
+  const schema = tool.inputSchema as { type?: unknown; required?: unknown } | undefined;
+  if (schema && typeof schema === 'object' && schema.type === 'object' && Array.isArray(schema.required)) {
+    if (typeof args !== 'object' || args === null) throw new InvalidArguments({ required: schema.required });
+    const missing = schema.required.filter((k) => !(k in args));
+    if (missing.length > 0) throw new InvalidArguments({ missing });
+  }
+
+  const res = await deps.fetch(`${agent.endpoint}/v1/call/${encodeURIComponent(toolId)}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(args ?? {}),
+  });
+  if (!res.ok) throw new AgentCallError(res.status, await res.json().catch(() => undefined));
+
+  const body = (await res.json()) as {
+    output?: unknown;
+    answer?: string;
+    valid?: boolean;
+    receipt: { jobId: string; sessionId: string; txHash: LightchainJob['tx_hash']; worker: LightchainJob['worker'] };
+  };
+  return {
+    output: body.output ?? body.answer,
+    answer: body.answer,
+    valid: !!body.valid,
+    job: {
+      job_id: body.receipt.jobId,
+      session_id: body.receipt.sessionId,
+      tx_hash: body.receipt.txHash,
+      worker: body.receipt.worker,
+    },
+  };
+}
+
+/** The deps `callAgent` needs, from a client: its paying fetch. */
+export function callDeps(lc: Lightchain): CallDeps {
+  return { fetch: lc.fetch };
 }
