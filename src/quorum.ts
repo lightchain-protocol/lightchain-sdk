@@ -24,7 +24,7 @@ export class WrongChain extends Error {}
 export class RpcDisagreement extends Error {}
 
 /** Heads further apart than this many blocks mean the nodes cannot be read at one block. */
-export const DEFAULT_MAX_HEAD_DISTANCE = 32n;
+export const DEFAULT_MAX_HEAD_DISTANCE = 8n;
 
 export function connectNodes(rpcUrls: string[]): ChainNode[] {
   if (rpcUrls.length === 0) throw new Error('no RPC endpoints');
@@ -45,6 +45,17 @@ export async function assertChain(nodes: ChainNode[], chainId: number): Promise<
 
 /** The lowest head of all nodes; throws `RpcDisagreement` if the heads are more than `maxDistance` apart. */
 export async function agreedBlock(nodes: ChainNode[], maxDistance = DEFAULT_MAX_HEAD_DISTANCE): Promise<bigint> {
+  return (await headRange(nodes, maxDistance)).agreed;
+}
+
+/**
+ * The lowest head of all nodes (`agreed`, where every node can be read) and the highest; throws
+ * `RpcDisagreement` if they are more than `maxDistance` apart.
+ */
+export async function headRange(
+  nodes: ChainNode[],
+  maxDistance = DEFAULT_MAX_HEAD_DISTANCE,
+): Promise<{ agreed: bigint; highest: bigint }> {
   const heads = await Promise.all(nodes.map((n) => n.client.getBlockNumber()));
   let min = heads[0];
   let max = heads[0];
@@ -57,7 +68,28 @@ export async function agreedBlock(nodes: ChainNode[], maxDistance = DEFAULT_MAX_
       `RPC heads too far apart: ${nodes.map((n, i) => `${n.url}@${heads[i]}`).join(', ')} (max ${maxDistance})`,
     );
   }
-  return min;
+  return { agreed: min, highest: max };
+}
+
+/**
+ * Waits until every node's head is at least `block`, polling every `intervalMs`; throws
+ * `RpcDisagreement` naming the laggards if that takes longer than `timeoutMs`.
+ */
+export async function waitForBlock(
+  nodes: ChainNode[],
+  block: bigint,
+  { intervalMs = 1_000, timeoutMs = 30_000 }: { intervalMs?: number; timeoutMs?: number } = {},
+): Promise<void> {
+  const until = Date.now() + timeoutMs;
+  for (;;) {
+    const heads = await Promise.all(nodes.map((n) => n.client.getBlockNumber()));
+    const behind = nodes.filter((_, i) => heads[i] < block);
+    if (behind.length === 0) return;
+    if (Date.now() >= until) {
+      throw new RpcDisagreement(`RPC ${behind.map((n) => n.url).join(', ')} has not reached block ${block}`);
+    }
+    await new Promise((ok) => setTimeout(ok, intervalMs));
+  }
 }
 
 /**

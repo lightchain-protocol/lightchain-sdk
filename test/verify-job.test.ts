@@ -29,6 +29,7 @@ function facts(over: Partial<JobFacts> = {}): JobFacts {
     worker: WORKER,
     sessionUser: AGENT,
     sessionModelId: MODEL,
+    submitBlockNumber: 100n,
     ...over,
   };
 }
@@ -97,6 +98,23 @@ for (const state of [0, 1]) {
     await assert.rejects(verifyJob('1', deps(facts({ state })), expectAll), JobNotDelivered);
   });
 }
+
+test('state 3 (TimedOut) does not match and does not throw, even with no commitment', async () => {
+  for (const commitment of [ZERO, keccak256(toHex(R))]) {
+    const res = await verifyJob('1', deps(facts({ state: 3, commitment })), expectAll);
+    assert.equal(res.match, false);
+    assert.deepEqual(res.reasons, ['job timed out']);
+    assert.equal(res.state, 3);
+  }
+});
+
+test('submittedAtOrAfterBlock: a job submitted before the call does not match', async () => {
+  const before = await verifyJob('1', deps(facts({ submitBlockNumber: 99n })), { ...expectAll, submittedAtOrAfterBlock: 100n });
+  assert.equal(before.match, false);
+  assert.deepEqual(before.reasons, ['job was submitted before this call']);
+  const at = await verifyJob('1', deps(facts({ submitBlockNumber: 100n })), { ...expectAll, submittedAtOrAfterBlock: 100n });
+  assert.equal(at.match, true);
+});
 
 test('zero commitment throws JobNotDelivered', async () => {
   await assert.rejects(verifyJob('1', deps(facts({ commitment: ZERO })), expectAll), JobNotDelivered);
@@ -177,6 +195,31 @@ test('verifyCall flags a receipt naming another agent or chain', async () => {
   const c = await verifyCall(agent, callResult({ chainId: 1 }), networks.testnet, undefined, { getJobFacts });
   assert.equal(c.match, false);
   assert.ok(c.reasons.some((r) => /chain/.test(r)));
+});
+
+test('verifyCall does not retry a timed-out job', async () => {
+  let n = 0;
+  const res = await verifyCall(agent, callResult(), networks.testnet, undefined, {
+    getJobFacts: async () => {
+      n++;
+      return facts({ state: 3, commitment: ZERO });
+    },
+    sleep: async () => assert.fail('no retry'),
+  });
+  assert.equal(n, 1);
+  assert.equal(res.match, false);
+  assert.deepEqual(res.reasons, ['job timed out']);
+});
+
+test('verifyCall bounds replay by the call\'s startBlock when it has one', async () => {
+  const getJobFacts = async () => facts({ submitBlockNumber: 100n });
+  const late = await verifyCall(agent, callResult({ startBlock: 101n }), networks.testnet, undefined, { getJobFacts });
+  assert.equal(late.match, false);
+  assert.ok(late.reasons.includes('job was submitted before this call'));
+  const ok = await verifyCall(agent, callResult({ startBlock: 100n }), networks.testnet, undefined, { getJobFacts });
+  assert.equal(ok.match, true);
+  const none = await verifyCall(agent, callResult(), networks.testnet, undefined, { getJobFacts });
+  assert.equal(none.match, true);
 });
 
 test('verifyCall retries JobNotDelivered, then rethrows after 12 tries', async () => {

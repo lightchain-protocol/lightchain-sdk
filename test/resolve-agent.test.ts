@@ -44,26 +44,46 @@ function deps(
     /** Older chain state by block, for manifest(agent, block). */
     history?: Record<string, Partial<LiveState>>;
     head?: bigint;
+    /** With several RPCs, the highest head; the agreed one is `head`. */
+    highest?: bigint;
     manifestBlocks?: (bigint | undefined)[];
+    resolveBlocks?: (bigint | undefined)[];
+    headCalls?: { n: number };
   } = {},
 ): ResolveDeps {
   const live = { ...baseLive, ...over.live };
-  const card = renderCard({ label: 'atlas', profile, liveState: live });
+  const head = over.head ?? 1000n;
+  const card = renderCard({ label: 'atlas', profile, liveState: live, agentsDomain: 'agents.test' });
+  const reader: ResolveDeps['reader'] = {
+    resolve: async (_label, block) => {
+      over.resolveBlocks?.push(block);
+      return { owner: OWNER, agent: over.agent ?? AGENT };
+    },
+    manifest: async (_agent, block) => {
+      over.manifestBlocks?.push(block);
+      if (block === undefined || block === head) return { profile, live };
+      const old = over.history?.[block.toString()];
+      if (!old) throw new Error(`no state at block ${block}`);
+      return { profile, live: { ...baseLive, ...old } };
+    },
+    blockNumber: async () => {
+      if (over.headCalls) over.headCalls.n++;
+      return head;
+    },
+  };
+  if (over.highest !== undefined) {
+    const highest = over.highest;
+    reader.heads = async () => {
+      if (over.headCalls) over.headCalls.n++;
+      return { agreed: head, highest };
+    };
+  }
   return {
     chainId: 8200,
-    reader: {
-      resolve: async () => ({ owner: OWNER, agent: over.agent ?? AGENT }),
-      manifest: async (_agent, block) => {
-        over.manifestBlocks?.push(block);
-        if (block === undefined) return { profile, live };
-        const old = over.history?.[block.toString()];
-        if (!old) throw new Error(`no state at block ${block}`);
-        return { profile, live: { ...baseLive, ...old } };
-      },
-      blockNumber: async () => over.head ?? 1000n,
-    },
+    reader,
     fetchCard: async () => (over.served ? over.served(card) : card),
     endpointFor: (label) => `https://${label}.agents.test`,
+    agentsDomain: 'agents.test',
   };
 }
 
@@ -111,7 +131,7 @@ const meta = (block: string, extra: Record<string, unknown> = {}) => ({
   ...extra,
 });
 const olderCard = (block: string) => ({
-  ...renderCard({ label: 'atlas', profile, liveState: { ...baseLive, profileVersion: 0 } }),
+  ...renderCard({ label: 'atlas', profile, liveState: { ...baseLive, profileVersion: 0 }, agentsDomain: 'agents.test' }),
   _meta: meta(block),
 });
 
@@ -127,9 +147,50 @@ test('a stale card within the window is accepted, and the Agent uses the latest 
       served: () => olderCard('990'),
     }),
   );
-  assert.deepEqual(blocks, [undefined, 990n]);
+  assert.deepEqual(blocks, [1000n, 990n]);
   assert.equal(agent.live.profileVersion, 1);
   assert.equal(agent.live.spentToday, 3n);
+});
+
+test('resolve and manifest are read at one block, taken once', async () => {
+  const resolveBlocks: (bigint | undefined)[] = [];
+  const manifestBlocks: (bigint | undefined)[] = [];
+  const headCalls = { n: 0 };
+  await resolveAgent('atlas', deps({ head: 1000n, resolveBlocks, manifestBlocks, headCalls }));
+  assert.deepEqual(resolveBlocks, [1000n]);
+  assert.deepEqual(manifestBlocks, [1000n]);
+  assert.equal(headCalls.n, 1);
+
+  // With several RPCs: the agreed head, from one heads() call.
+  const many = { resolveBlocks: [] as (bigint | undefined)[], manifestBlocks: [] as (bigint | undefined)[], headCalls: { n: 0 } };
+  await resolveAgent('atlas', deps({ head: 1000n, highest: 1004n, ...many }));
+  assert.deepEqual(many.resolveBlocks, [1000n]);
+  assert.deepEqual(many.manifestBlocks, [1000n]);
+  assert.equal(many.headCalls.n, 1);
+});
+
+test('several RPCs: a card from a block above the agreed head but not above the highest is read at its block', async () => {
+  const blocks: (bigint | undefined)[] = [];
+  const agent = await resolveAgent(
+    'atlas',
+    deps({ head: 1000n, highest: 1005n, history: { '1003': { profileVersion: 0 } }, manifestBlocks: blocks, served: () => olderCard('1003') }),
+  );
+  assert.deepEqual(blocks, [1000n, 1003n]);
+  assert.equal(agent.live.profileVersion, 1, 'the Agent is the agreed state');
+  // ... and at the highest head itself.
+  await resolveAgent('atlas', deps({ head: 1000n, highest: 1005n, history: { '1005': { profileVersion: 0 } }, served: () => olderCard('1005') }));
+});
+
+test('a card from a block above the highest head is a CardMismatch', async () => {
+  await assert.rejects(
+    resolveAgent('atlas', deps({ head: 1000n, highest: 1005n, history: { '1006': { profileVersion: 0 } }, served: () => olderCard('1006') })),
+    CardMismatch,
+  );
+  // With one RPC the agreed head is the highest.
+  await assert.rejects(
+    resolveAgent('atlas', deps({ head: 1000n, history: { '1001': { profileVersion: 0 } }, served: () => olderCard('1001') })),
+    CardMismatch,
+  );
 });
 
 test('a stale card is refused when the current state is paused', async () => {
@@ -203,8 +264,17 @@ test('a non-ok card fetch is a CardFetchError; the fetch is uncached', async () 
   assert.equal(seen[0].init?.cache, 'no-store');
 });
 
-test('defaultResolveDeps fills chainId', () => {
-  assert.equal(defaultResolveDeps(networks.testnet).chainId, 8200);
+test('defaultResolveDeps fills chainId and agentsDomain', () => {
+  const d = defaultResolveDeps(networks.testnet);
+  assert.equal(d.chainId, 8200);
+  assert.equal(d.agentsDomain, networks.testnet.agentsDomain);
+});
+
+test('the rendered card the served one is checked against lists the A2A interface', async () => {
+  await assert.rejects(
+    resolveAgent('atlas', deps({ served: (c) => ({ ...c, supportedInterfaces: [] }) })),
+    CardMismatch,
+  );
 });
 
 test('mainnet (no AgentRegistry) is AgentsNotDeployed', () => {

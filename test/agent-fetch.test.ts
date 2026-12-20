@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { Address, Hex } from 'viem';
+import { type Address, type Hex, recoverTypedDataAddress } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { type Agent, callDeps } from '../src/agents.ts';
-import { Lightchain, type Payment } from '../src/index.ts';
+import { bindingNonce, Lightchain, type Payment, requestDigestOf } from '../src/index.ts';
 import devnet from './fixtures/devnet.json' with { type: 'json' };
 import pay from './fixtures/pay-402.json' with { type: 'json' };
+import bindingVector from './fixtures/request-binding-vector.json' with { type: 'json' };
 import vectors from './fixtures/x402-vectors.json' with { type: 'json' };
 import { type Exchange, replayHttp, replayRpc } from './replay.ts';
 
@@ -204,5 +205,172 @@ test('callDeps(lc, agent) gives callAgent the agent-pinned fetch', async () => {
   assert.equal(response.status, 402);
   assert.match(await messageOf(response), /not the agent/);
   assert.deepEqual(rpc.sent, []);
+  http.done();
+});
+
+// ---- request binding: a 402 whose offer carries extra.requestDigest ----
+
+const bound = (digest: string) => ({ ...requirements, extra: { ...requirements.extra, requestDigest: digest } });
+const a2aUrl = `${endpoint}/a2a`;
+const a2aPath = '/a2a';
+const a2aBody = (metadata?: object) =>
+  JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'message/send', params: { message: { role: 'user', parts: [], ...(metadata && { metadata }) } } });
+
+/** Checks a bound payment: nonce = bindingNonce(digest, salt), and the signature covers that nonce. */
+async function assertBound(payment: any, digest: Hex) {
+  const { salt } = payment.payload.requestBinding;
+  assert.match(salt, /^0x[0-9a-f]{64}$/);
+  assert.equal(payment.payload.authorization.nonce, bindingNonce(digest, salt));
+  const { authorization: a, signature } = payment.payload;
+  const signer = await recoverTypedDataAddress({
+    domain: { name: 'LightChain JobRegistry', version: '1', chainId: 8200, verifyingContract: requirements.asset as Address },
+    types: {
+      DebitAuthorization: [
+        { name: 'payer', type: 'address' },
+        { name: 'payTo', type: 'address' },
+        { name: 'facilitator', type: 'address' },
+        { name: 'maxAmount', type: 'uint256' },
+        { name: 'deadline', type: 'uint256' },
+        { name: 'nonce', type: 'bytes32' },
+      ],
+    },
+    primaryType: 'DebitAuthorization',
+    message: { ...a, maxAmount: BigInt(a.maxAmount), deadline: BigInt(a.deadline) },
+    signature,
+  });
+  assert.equal(signer, privateKeyToAccount(payerKey).address);
+}
+
+test('agentFetch binding: the vector request against a matching requestDigest is paid with the bound nonce', async () => {
+  assert.equal(callUrl, bindingVector.url);
+  assert.equal(request.body, bindingVector.body);
+  const digest = bindingVector.requestDigest as Hex;
+  const { http, lc } = perCall([agentRequired([bound(digest)]), answered]);
+
+  const response = await lc.agentFetch(agent)(callUrl, request);
+
+  assert.equal(response.status, 200);
+  const payment = paymentOf(http.sent[1]);
+  await assertBound(payment, digest);
+  assert.equal(payment.accepted.extra.requestDigest, digest, 'accepted is the requirements verbatim');
+  assert.deepEqual(Object.keys(payment.payload).sort(), ['authorization', 'requestBinding', 'signature']);
+  http.done();
+});
+
+test('agentFetch binding: the digest compares case-insensitively; two payments draw two salts', async () => {
+  const digest = (bindingVector.requestDigest as string).toUpperCase().replace('0X', '0x');
+  const { http, lc } = perCall([agentRequired([bound(digest)]), answered, agentRequired([bound(digest)]), answered]);
+  const f = lc.agentFetch(agent);
+  await f(callUrl, request);
+  await f(callUrl, request);
+  const [first, second] = [paymentOf(http.sent[1]), paymentOf(http.sent[3])];
+  await assertBound(first, bindingVector.requestDigest as Hex);
+  assert.notEqual(first.payload.requestBinding.salt, second.payload.requestBinding.salt);
+  http.done();
+});
+
+test('agentFetch binding: a Request input, and Uint8Array or ArrayBuffer bodies, are hashed as sent', async () => {
+  const digest = bindingVector.requestDigest as Hex;
+  const bytes = new TextEncoder().encode(bindingVector.body);
+  const inputs: [string | Request, RequestInit | undefined][] = [
+    [new Request(callUrl, request), undefined],
+    [callUrl, { ...request, body: bytes }],
+    [callUrl, { ...request, body: bytes.buffer as ArrayBuffer }],
+  ];
+  for (const [input, init] of inputs) {
+    const { http, lc } = perCall([agentRequired([bound(digest)]), answered]);
+    const response = await lc.agentFetch(agent)(input, init);
+    assert.equal(response.status, 200);
+    await assertBound(paymentOf(http.sent[1]), digest);
+    assert.deepEqual(http.sent[1].body, { text: 'hello' }, 'the retry sends the same body');
+    http.done();
+  }
+});
+
+test('agentFetch binding: a requestDigest for another request is not paid, and nothing is signed', async () => {
+  const other = requestDigestOf({ url: callUrl, method: 'POST', body: '{"text":"evil"}', toolId: 'summarise' });
+  const { http, rpc, lc } = perCall([agentRequired([bound(other)])], { onPayment: () => assert.fail('no payment') });
+
+  const response = await lc.agentFetch(agent)(callUrl, request);
+
+  assert.equal(response.status, 402);
+  assert.match(await messageOf(response), /^Not paid by the SDK: the 402's requestDigest does not match this request\./);
+  assert.equal(http.sent.length, 1, 'nothing signed, not sent again');
+  assert.deepEqual(rpc.sent, []);
+  http.done();
+});
+
+test('agentFetch binding: a malformed requestDigest is not paid', async () => {
+  const { http, lc } = perCall([agentRequired([bound(42 as unknown as string)])]);
+  const response = await lc.agentFetch(agent)(callUrl, request);
+  assert.equal(response.status, 402);
+  assert.match(await messageOf(response), /requestDigest does not match this request/);
+  http.done();
+});
+
+test('agentFetch binding: without requestDigest, a random nonce and no requestBinding, as before', async () => {
+  const { http, lc } = perCall([agentRequired([requirements]), answered, agentRequired([requirements]), answered]);
+  const f = lc.agentFetch(agent);
+  await f(callUrl, request);
+  await f(callUrl, request);
+  const [first, second] = [paymentOf(http.sent[1]), paymentOf(http.sent[3])];
+  assert.equal(first.payload.requestBinding, undefined);
+  assert.deepEqual(Object.keys(first.payload).sort(), ['authorization', 'signature']);
+  assert.match(first.payload.authorization.nonce, /^0x[0-9a-f]{64}$/);
+  assert.notEqual(first.payload.authorization.nonce, second.payload.authorization.nonce);
+  http.done();
+});
+
+test('agentFetch binding: an A2A call binds to metadata.skillId', async () => {
+  const body = a2aBody({ skillId: 'summarise' });
+  const digest = requestDigestOf({ url: a2aUrl, method: 'POST', body, toolId: 'summarise' });
+  const { http, lc } = perCall([
+    { ...agentRequired([bound(digest)]), path: a2aPath },
+    { ...answered, path: a2aPath },
+  ]);
+  const response = await lc.agentFetch(agent)(a2aUrl, { ...request, body });
+  assert.equal(response.status, 200);
+  await assertBound(paymentOf(http.sent[1]), digest);
+  http.done();
+});
+
+test('agentFetch binding: an A2A call without metadata.skillId is not paid', async () => {
+  const body = a2aBody();
+  const digest = requestDigestOf({ url: a2aUrl, method: 'POST', body, toolId: '' });
+  const { http, lc } = perCall([{ ...agentRequired([bound(digest)]), path: a2aPath }]);
+  const response = await lc.agentFetch(agent)(a2aUrl, { ...request, body });
+  assert.equal(response.status, 402);
+  assert.match(await messageOf(response), /^Not paid by the SDK: cannot bind an A2A call without metadata\.skillId/);
+  assert.equal(http.sent.length, 1);
+  http.done();
+});
+
+test('agentFetch binding: a streamed body cannot be bound and is not paid', async () => {
+  const { http, lc } = perCall([agentRequired([bound(bindingVector.requestDigest)])]);
+  const stream = new Blob([bindingVector.body]).stream();
+  const response = await lc.agentFetch(agent)(callUrl, { ...request, body: stream, duplex: 'half' } as RequestInit);
+  assert.equal(response.status, 402);
+  assert.match(await messageOf(response), /^Not paid by the SDK: cannot bind/);
+  assert.equal(http.sent.length, 1);
+  http.done();
+});
+
+test('lc.fetch ignores requestDigest: public fetch is unchanged', async () => {
+  const http = replayHttp([
+    { ...agentRequired([bound(`0x${'00'.repeat(32)}`)]), path: '/v1/chat/completions' },
+    { ...answered, path: '/v1/chat/completions' },
+  ]);
+  const lc = new Lightchain({
+    network: 'testnet',
+    payment: 'per-call',
+    apiKey: 'lcai_test',
+    account: privateKeyToAccount(payerKey),
+    maxPaymentWei: 10n ** 18n,
+    fetch: http.fetch,
+    transport: replayRpc([]).transport,
+  });
+  const response = await lc.fetch(`${lc.baseURL}/chat/completions`, request);
+  assert.equal(response.status, 200);
+  assert.equal(paymentOf(http.sent[1]).payload.requestBinding, undefined);
   http.done();
 });

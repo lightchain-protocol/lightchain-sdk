@@ -87,15 +87,20 @@ export function toolsOf(profile: Hex): Tool[] {
   return tools;
 }
 
-/** The A2A agent card from the agent's manifest profile and live state. */
-export function renderCard(a: { label: string; profile: Hex; liveState: LiveState }) {
+/**
+ * The A2A agent card from the agent's manifest profile and live state. `agentsDomain` is the
+ * network's agents domain: the card lists the agent's A2A endpoint, `https://<label>.<agentsDomain>/a2a`.
+ */
+export function renderCard(a: { label: string; profile: Hex; liveState: LiveState; agentsDomain: string }) {
   const p = parseProfile(a.profile);
   const tools: any[] = Array.isArray(p.lightchain?.tools) ? p.lightchain.tools.slice(0, 32) : [];
   return {
     name: `${a.label}.lcai`,
     description: clean(p.description) ?? '',
     version: String(a.liveState.profileVersion),
-    supportedInterfaces: [],
+    supportedInterfaces: [
+      { url: `https://${a.label}.${a.agentsDomain}/a2a`, protocolBinding: 'JSONRPC', protocolVersion: '1.0' },
+    ],
     capabilities: { streaming: false, pushNotifications: false, extendedAgentCard: false },
     defaultInputModes: ['text/plain', 'application/json'],
     defaultOutputModes: ['text/plain', 'application/json'],

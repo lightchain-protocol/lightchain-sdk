@@ -31,13 +31,26 @@ const liveState: LiveState = {
   spentToday: 0n,
 };
 
-const card = renderCard({ label: 'alice', profile, liveState });
+const card = renderCard({ label: 'alice', profile, liveState, agentsDomain: 'agents.testnet.lightchain.ai' });
 
 test('renderCard renders name, version and skills from the profile', () => {
   assert.equal(card.name, 'alice.lcai');
   assert.equal(card.version, '1');
   assert.ok(card.skills.some((s) => s.id === 'summarise'));
   assert.equal(toolsOf(profile)[0]?.id, 'summarise');
+});
+
+test('renderCard lists the A2A interface at the agent host', () => {
+  assert.deepEqual(card.supportedInterfaces, [
+    { url: 'https://alice.agents.testnet.lightchain.ai/a2a', protocolBinding: 'JSONRPC', protocolVersion: '1.0' },
+  ]);
+  // Key order is irrelevant to cardsEqual: a gateway may serve the entry in any order.
+  const reordered = {
+    ...card,
+    supportedInterfaces: [{ protocolVersion: '1.0', protocolBinding: 'JSONRPC', url: 'https://alice.agents.testnet.lightchain.ai/a2a' }],
+  };
+  assert.equal(cardsEqual(card, reordered), true);
+  assert.equal(cardsEqual(card, { ...card, supportedInterfaces: [] }), false);
 });
 
 test('cardsEqual ignores signatures and _meta', () => {

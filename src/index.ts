@@ -8,6 +8,7 @@ export {
   type Payment,
 } from './client.ts';
 export { type Network, networks } from './networks.ts';
+export { type BoundRequest, bindingNonce, requestDigestOf } from './request-binding.ts';
 export {
   type Agent,
   type AgentReader,

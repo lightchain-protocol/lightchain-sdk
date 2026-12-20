@@ -12,11 +12,13 @@ import {
   type JsonRpcAccount,
   type LocalAccount,
   type PublicClient,
+  stringToBytes,
   type Transport,
   type WalletClient,
 } from 'viem';
 import { jobRegistryAbi } from './abi.ts';
 import { type Network, networks } from './networks.ts';
+import { bindingNonce, boundToolId, randomSalt, requestDigestOf } from './request-binding.ts';
 
 export type LightchainOptions = {
   /** `mainnet`, `testnet`, or the endpoints of another network (a devnet). */
@@ -121,8 +123,11 @@ type X402Accept = {
   asset?: unknown;
   payTo?: unknown;
   maxTimeoutSeconds?: unknown;
-  extra?: { name?: unknown; version?: unknown; facilitatorAddress?: unknown };
+  extra?: { name?: unknown; version?: unknown; facilitatorAddress?: unknown; requestDigest?: unknown };
 };
+
+/** A payment bound to its request: the nonce it signs, and the salt that, with the request's digest, derives it. */
+type Binding = { nonce: Hex; salt: Hex };
 
 /** A /v1 402 body: OpenAI's error, with the ways to pay in `accepts`. */
 type PaymentRequired = { error?: { message?: string; code?: string; accepts?: (DelegateAccept | X402Accept)[] } };
@@ -286,7 +291,13 @@ export class Lightchain {
   fetch = (input: string | URL | Request, init?: RequestInit): Promise<Response> =>
     this.#payingFetch(input, init, { scheme: this.#payment });
 
-  /** A fetch for calling one agent's gateway. It never sends the API key, never makes a delegate deposit, and pays a 402 only with a per-call x402 prepaid-debit whose payTo is `agent`, capped by maxPaymentWei. Any other 402 is returned unpaid. */
+  /** A fetch for calling one agent's gateway. It never sends the API key, never makes a delegate deposit, and pays a 402 only with a per-call x402 prepaid-debit whose payTo is `agent`, capped by maxPaymentWei. Any other 402 is returned unpaid.
+   *
+   * When the offer names `extra.requestDigest`, the payment is bound to the request: it is paid only
+   * if the request being sent has that digest (`requestDigestOf`), and the authorization's nonce is
+   * `bindingNonce(digest, salt)` for a fresh salt, sent as `requestBinding.salt` in the payload. A
+   * request that cannot be bound (a streamed body, an A2A call with no `metadata.skillId`) is not paid.
+   */
   agentFetch(agent: Address): typeof fetch {
     if (typeof agent !== 'string' || !isAddress(agent)) throw new Error(`agentFetch needs the agent's address, not ${agent}.`);
     const policy: PayPolicy = { scheme: 'per-call', payTo: agent };
@@ -328,7 +339,11 @@ export class Lightchain {
       if (perCall) {
         const { payTo } = accept as X402Accept;
         if (agent && !sameAddress(payTo, agent)) throw new Error(`the 402 pays ${payTo}, not the agent ${agent}.`);
-        payment = await this.#signPayment(wallet, accept as X402Accept);
+        // An agent's gateway may bind the payment to the request; public fetch never binds.
+        const binding = agent && (accept as X402Accept).extra?.requestDigest !== undefined
+          ? await bindingFor(input, init, again, (accept as X402Accept).extra!.requestDigest)
+          : undefined;
+        payment = await this.#signPayment(wallet, accept as X402Accept, binding);
       } else {
         const deposit = this.#checkDelegateOffer(wallet.account, accept as DelegateAccept);
         const hash = await this.depositAndAuthorize(deposit.delegate, deposit.value);
@@ -429,10 +444,12 @@ export class Lightchain {
    * The PAYMENT-SIGNATURE for a 402's prepaid-debit requirements, once they
    * name this network, its JobRegistry and the scheme's domain, and ask for
    * at most maxPaymentWei: a debit authorization of that amount, valid for
-   * maxTimeoutSeconds, with a fresh random nonce. The wallet client signs it:
-   * a local account by itself, a JSON-RPC one by eth_signTypedData_v4 to its wallet.
+   * maxTimeoutSeconds, with a fresh random nonce, or, given a `binding`, its
+   * nonce, with its salt beside the signature as `requestBinding`. The wallet
+   * client signs it: a local account by itself, a JSON-RPC one by
+   * eth_signTypedData_v4 to its wallet.
    */
-  async #signPayment(wallet: WalletClient<Transport, Chain, Signer>, accept: X402Accept): Promise<string> {
+  async #signPayment(wallet: WalletClient<Transport, Chain, Signer>, accept: X402Accept, binding?: Binding): Promise<string> {
     const { network, asset, amount, payTo, maxTimeoutSeconds: timeout, extra } = accept;
     const chain = `eip155:${this.network.chainId}`;
     if (network !== chain) throw new Error(`the 402 is for network ${network}, not ${chain}.`);
@@ -454,7 +471,7 @@ export class Lightchain {
     }
     // The cap is the amount asked, not maxPaymentWei: the server debits the fee, at most the cap.
     const deadline = BigInt(Math.floor(Date.now() / 1000) + timeout);
-    const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+    const nonce = binding?.nonce ?? bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
     const message = { payer: wallet.account.address, payTo, facilitator, maxAmount, deadline, nonce };
     const signature = await wallet.signTypedData({
       domain: { ...DEBIT_DOMAIN, chainId: this.network.chainId, verifyingContract: this.network.jobRegistry },
@@ -464,6 +481,41 @@ export class Lightchain {
     });
     const authorization = { ...message, maxAmount: maxAmount.toString(), deadline: deadline.toString() };
     // `accepted` is the requirements verbatim: the server compares them field by field.
-    return toBase64(JSON.stringify({ x402Version: 2, accepted: accept, payload: { signature, authorization } }));
+    const payload = { signature, authorization, ...(binding && { requestBinding: { salt: binding.salt } }) };
+    return toBase64(JSON.stringify({ x402Version: 2, accepted: accept, payload }));
   }
+}
+
+/**
+ * The binding for a 402 whose offer names `requestDigest`: once the request
+ * being sent has that digest, a fresh salt and the nonce it derives. Throws,
+ * with the reason, when the digests differ or the request cannot be bound.
+ * `again` is the request still unsent, for reading a Request's body.
+ */
+async function bindingFor(
+  input: string | URL | Request,
+  init: RequestInit | undefined,
+  again: string | URL | Request,
+  requestDigest: unknown,
+): Promise<Binding> {
+  const url = input instanceof Request ? input.url : String(input);
+  const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+  const body = await bodyBytes(init, again);
+  const digest = requestDigestOf({ url, method, body, toolId: boundToolId(url, body) });
+  if (typeof requestDigest !== 'string' || requestDigest.toLowerCase() !== digest) {
+    throw new Error("the 402's requestDigest does not match this request.");
+  }
+  const salt = randomSalt();
+  return { nonce: bindingNonce(digest, salt), salt };
+}
+
+/** The bytes of the body being sent: init's, else the Request's; a stream, form or blob in init cannot be hashed ahead. */
+async function bodyBytes(init: RequestInit | undefined, again: string | URL | Request): Promise<Uint8Array> {
+  const body = init?.body;
+  if (body === undefined) return again instanceof Request ? new Uint8Array(await again.clone().arrayBuffer()) : new Uint8Array();
+  if (body === null) return new Uint8Array();
+  if (typeof body === 'string') return stringToBytes(body);
+  if (body instanceof ArrayBuffer) return new Uint8Array(body);
+  if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+  throw new Error('cannot bind a request whose body is a stream, form or blob: its bytes cannot be hashed before it is sent.');
 }

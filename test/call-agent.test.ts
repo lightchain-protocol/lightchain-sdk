@@ -78,6 +78,25 @@ test('happy path: output/answer/valid are derived from r; receipt kept', async (
   assert.equal(calls[0][0], 'https://atlas.agents.testnet.lightchain.ai/v1/call/summarise');
 });
 
+test('with a blockNumber seam, the block before the call is recorded as startBlock', async () => {
+  const order: string[] = [];
+  const f = (async () => {
+    order.push('fetch');
+    return { ok: true, status: 200, json: async () => ({ r: R, receipt }) };
+  }) as unknown as typeof fetch;
+  const blockNumber = async () => {
+    order.push('blockNumber');
+    return 123n;
+  };
+  const r = await callAgent(agent, 'summarise', { text: 'a' }, { fetch: f, blockNumber });
+  assert.equal(r.startBlock, 123n);
+  assert.deepEqual(order, ['blockNumber', 'fetch']);
+
+  const { f: plain } = ok({ r: R, receipt });
+  const without = await callAgent(agent, 'summarise', { text: 'a' }, { fetch: plain });
+  assert.equal('startBlock' in without, false);
+});
+
 test('gateway error', async () => {
   const { f } = fake({ ok: false, status: 409, json: async () => ({ error: 'agent_paused', retryable: false }) });
   await assert.rejects(callAgent(agent, 'summarise', { text: 'a' }, { fetch: f }), (e: unknown) => {

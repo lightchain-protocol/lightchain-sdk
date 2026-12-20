@@ -9,6 +9,7 @@ import {
   type ChainClient,
   canonicalJson,
   type ChainNode,
+  DEFAULT_MAX_HEAD_DISTANCE,
   RpcDisagreement,
   readAll,
   WrongChain,
@@ -19,12 +20,12 @@ type Read = { functionName: string; args?: readonly unknown[]; blockNumber?: big
 /** A fake RPC node: a chain id, a head, and an answer per read; records the block of every read. */
 function node(
   url: string,
-  o: { chainId?: number; head?: bigint; read?: (r: Read) => unknown } = {},
+  o: { chainId?: number; head?: bigint | (() => bigint); read?: (r: Read) => unknown } = {},
 ): ChainNode & { reads: Read[] } {
   const reads: Read[] = [];
   const client: ChainClient = {
     getChainId: async () => o.chainId ?? 8200,
-    getBlockNumber: async () => o.head ?? 100n,
+    getBlockNumber: async () => (typeof o.head === 'function' ? o.head() : (o.head ?? 100n)),
     readContract: async (r) => {
       reads.push({ functionName: r.functionName, args: r.args, blockNumber: r.blockNumber });
       return o.read ? o.read(r) : null;
@@ -50,6 +51,12 @@ test('agreedBlock throws RpcDisagreement when heads are too far apart', async ()
     agreedBlock([node('a', { head: 200n }), node('b', { head: 100n })], 32n),
     (e: unknown) => e instanceof RpcDisagreement && /heads too far apart/.test(e.message),
   );
+});
+
+test('the default head distance is 8 blocks', async () => {
+  assert.equal(DEFAULT_MAX_HEAD_DISTANCE, 8n);
+  assert.equal(await agreedBlock([node('a', { head: 108n }), node('b', { head: 100n })]), 100n);
+  await assert.rejects(agreedBlock([node('a', { head: 109n }), node('b', { head: 100n })]), RpcDisagreement);
 });
 
 test('readAll reads every node at the block and returns the agreed result', async () => {
@@ -137,6 +144,35 @@ test('2-RPC agent reader: heads too far apart is an RpcDisagreement', async () =
   await agentReader(networks.testnet, [a, b], { maxHeadDistance: 100n }).resolve('atlas');
 });
 
+test('2-RPC agent reader: heads() gives the agreed and the highest head', async () => {
+  const reader = agentReader(networks.testnet, [node('a', { head: 105n }), node('b', { head: 100n })]);
+  assert.deepEqual(await reader.heads!(), { agreed: 100n, highest: 105n });
+  const solo = agentReader(networks.testnet, [node('s', { head: 100n })]);
+  assert.deepEqual(await solo.heads!(), { agreed: 100n, highest: 100n });
+});
+
+test('2-RPC agent reader: a read above the agreed block waits until every node has it', async () => {
+  let bHead = 100n;
+  const a = node('a', { head: 103n, read: agentChain() });
+  const b = node('b', { head: () => bHead, read: agentChain() });
+  const reader = agentReader(networks.testnet, [a, b], { pollIntervalMs: 1 });
+  assert.equal(await reader.blockNumber(), 100n);
+  setTimeout(() => {
+    bHead = 103n;
+  }, 20);
+  await reader.manifest(AGENT, 103n);
+  assert.deepEqual([a.reads[0].blockNumber, b.reads[0].blockNumber], [103n, 103n]);
+  assert.equal(bHead, 103n, 'read only once b had the block');
+});
+
+test('2-RPC agent reader: a node that never reaches the block is an RpcDisagreement', async () => {
+  const a = node('a', { head: 103n, read: agentChain() });
+  const b = node('b', { head: 100n, read: agentChain() });
+  const reader = agentReader(networks.testnet, [a, b], { pollIntervalMs: 1, waitTimeoutMs: 20 });
+  await assert.rejects(reader.manifest(AGENT, 103n), (e: unknown) => e instanceof RpcDisagreement && /103/.test(e.message));
+  assert.equal(a.reads.length + b.reads.length, 0);
+});
+
 test('agent reader: a node on the wrong chain is refused before any read', async () => {
   const a = node('a', { read: agentChain() });
   const b = node('b', { chainId: 1, read: agentChain() });
@@ -157,7 +193,13 @@ test('1-RPC agent reader reads at latest', async () => {
 
 // ---- job facts over fake nodes ----
 
-const job = (worker: Address) => ({ sessionId: 7n, worker, state: 2, responseCiphertextHash: `0x${'33'.repeat(32)}` });
+const job = (worker: Address) => ({
+  sessionId: 7n,
+  worker,
+  state: 2,
+  responseCiphertextHash: `0x${'33'.repeat(32)}`,
+  submitBlockNumber: 90n,
+});
 const session = { user: AGENT, modelId: `0x${'11'.repeat(32)}` };
 
 test('2-RPC job facts agree at one block', async () => {
@@ -167,6 +209,7 @@ test('2-RPC job facts agree at one block', async () => {
   const f = await jobFactsReader(networks.testnet, [a, b])('1');
   assert.equal(f.sessionUser, AGENT);
   assert.equal(f.worker, OWNER);
+  assert.equal(f.submitBlockNumber, 90n);
   for (const n of [a, b]) assert.deepEqual(n.reads.map((r) => r.blockNumber), [100n, 100n]);
 });
 
