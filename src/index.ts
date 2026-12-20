@@ -24,4 +24,10 @@ export {
   defaultResolveDeps,
   type ResolveDeps,
   resolveAgent,
+  hashAnswer,
+  JobNotDelivered,
+  type VerifyDeps,
+  type VerifyResult,
+  verifyDeps,
+  verifyJob,
 } from './agents.ts';

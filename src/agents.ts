@@ -1,5 +1,5 @@
-import { type Address, createPublicClient, type Hex, http, zeroAddress } from 'viem';
-import { agentContractAbi, agentRegistryAbi } from './agent-abi.ts';
+import { type Address, createPublicClient, type Hex, http, keccak256, toBytes, zeroAddress } from 'viem';
+import { agentContractAbi, agentRegistryAbi, jobRegistryReadAbi } from './agent-abi.ts';
 import type { Lightchain, LightchainJob } from './client.ts';
 import type { Network } from './networks.ts';
 import { cardsEqual, type LiveState, renderCard, type Tool, toolsOf } from './render-card.ts';
@@ -159,4 +159,55 @@ export async function callAgent(agent: Agent, toolId: string, args: unknown, dep
 /** The deps `callAgent` needs, from a client: its paying fetch. */
 export function callDeps(lc: Lightchain): CallDeps {
   return { fetch: lc.fetch };
+}
+
+export type VerifyResult = { match: boolean; commitment: Hex; computed: Hex; delivered: boolean };
+
+/** The job has no delivered answer yet. */
+export class JobNotDelivered extends Error {}
+
+export type VerifyDeps = {
+  getCommitment(jobId: string): Promise<{ responseBlobHash: Hex; delivered: boolean }>;
+  fetchR(jobId: string): Promise<string>;
+};
+
+// NOTE: unconfirmed against a live job — see plan Task 6; gated integration validates this
+export function hashAnswer(r: string): Hex {
+  return keccak256(toBytes(r));
+}
+
+export async function verifyJob(jobId: string, deps: VerifyDeps): Promise<VerifyResult> {
+  const { responseBlobHash, delivered } = await deps.getCommitment(jobId);
+  if (!delivered) throw new JobNotDelivered(`job ${jobId} has no delivered answer yet`);
+  const r = await deps.fetchR(jobId);
+  const computed = hashAnswer(r);
+  return {
+    match: computed.toLowerCase() === responseBlobHash.toLowerCase(),
+    commitment: responseBlobHash,
+    computed,
+    delivered: true,
+  };
+}
+
+export function verifyDeps(network: Network, endpoint: string, rpcUrls?: string[]): VerifyDeps {
+  const client = createPublicClient({ transport: http(rpcUrls?.[0] ?? network.rpcUrl) });
+  return {
+    async getCommitment(jobId) {
+      const job = await client.readContract({
+        address: network.jobRegistry,
+        abi: jobRegistryReadAbi,
+        functionName: 'getJob',
+        args: [BigInt(jobId)],
+      });
+      const responseBlobHash = job.responseBlobHash;
+      return { responseBlobHash, delivered: responseBlobHash !== `0x${'0'.repeat(64)}` };
+    },
+    // NOTE: depends on the gateway /v1/jobs endpoint (not yet deployed) — see plan Task 9
+    async fetchR(jobId) {
+      const res = await fetch(`${endpoint}/v1/jobs/${jobId}`);
+      if (!res.ok) throw new Error(`jobs endpoint ${res.status}`);
+      const b = (await res.json()) as { r: string };
+      return b.r;
+    },
+  };
 }
