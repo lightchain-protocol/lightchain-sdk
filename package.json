@@ -33,7 +33,8 @@
     "acceptance:per-call:fresh": "node scripts/fresh-wallet.ts acceptance:per-call",
     "acceptance:agents": "node scripts/acceptance-agents.ts",
     "demo:m1": "node scripts/m1-demo.ts",
-    "acceptance:erc8004": "node scripts/acceptance-erc8004.ts"
+    "acceptance:erc8004": "node scripts/acceptance-erc8004.ts",
+    "create-agent": "node scripts/create-agent.ts"
   },
   "dependencies": {
     "viem": "^2.47.6"

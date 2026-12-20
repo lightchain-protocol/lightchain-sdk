@@ -1,4 +1,25 @@
 export { jobRegistryAbi } from './abi.ts';
+export { agentFactoryAbi, agentOwnerAbi, agentRegistryAbi } from './agent-abi.ts';
+export {
+  type AgentPolicy,
+  type AgentProfileInput,
+  type AgentQuote,
+  type AgentToolSpec,
+  agentPolicy,
+  agentProfile,
+  agentSalt,
+  type CreateAgentOptions,
+  type CreatedAgent,
+  createAgent,
+  createAgentTx,
+  type EnableGatewayOptions,
+  type EncodedTx,
+  enableGateway,
+  enableGatewayTxs,
+  type GatewayTxs,
+  quoteAgent,
+  revertReason,
+} from './create-agent.ts';
 export {
   type Balance,
   type Deposit,
