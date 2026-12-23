@@ -5,7 +5,9 @@ import {
   custom,
   decodeFunctionData,
   encodeAbiParameters,
+  encodeErrorResult,
   encodeEventTopics,
+  parseAbi,
   type Hex,
   hexToString,
   keccak256,
@@ -24,6 +26,7 @@ import {
   agentProfile,
   agentRegistryAbi,
   createAgent,
+  revertReason,
   enableGateway,
   Lightchain,
   networks,
@@ -61,6 +64,10 @@ type ChainState = {
   agentBalance: bigint;
   /** An eth_call to this selector reverts. */
   revert?: Hex;
+  /** The createAgent receipt carries no AgentCreated log. */
+  noCreatedLog?: boolean;
+  /** resolve(label) after creation, instead of [account, AGENT]. */
+  resolvedAfter?: [Address, Address];
 };
 
 /**
@@ -100,7 +107,7 @@ function fakeChain(overrides: Partial<ChainState> = {}) {
           if (s === sel('function available(string)')) return encodeAbiParameters(parseAbiParameters('bool'), [state.available]);
           if (s === sel('function resolve(string)')) {
             const created = raws.some((r) => parseTransaction(r).to?.toLowerCase() === FACTORY.toLowerCase());
-            return encodeAbiParameters(parseAbiParameters('address, address'), created ? [account.address, AGENT] : state.resolved);
+            return encodeAbiParameters(parseAbiParameters('address, address'), created ? (state.resolvedAfter ?? [account.address, AGENT]) : state.resolved);
           }
           if (s === sel('function modelTierOf(bytes32)')) return encodeAbiParameters(parseAbiParameters('uint8'), [state.modelTier]);
           // Simulations of the transactions: createAgent returns the agent, the rest nothing.
@@ -137,7 +144,7 @@ function fakeChain(overrides: Partial<ChainState> = {}) {
         case 'eth_getTransactionReceipt': {
           const raw = raws.find((r) => keccak256(r) === params[0]);
           const tx = raw && parseTransaction(raw);
-          const logs = tx && tx.to?.toLowerCase() === FACTORY.toLowerCase() ? [agentCreatedLog(tx.data as Hex, params[0])] : [];
+          const logs = tx && !state.noCreatedLog && tx.to?.toLowerCase() === FACTORY.toLowerCase() ? [agentCreatedLog(tx.data as Hex, params[0])] : [];
           return {
             transactionHash: params[0], blockHash: `0x${'11'.repeat(32)}`, blockNumber: '0x10', status: '0x1', logs,
             from: account.address, to: tx?.to, gasUsed: '0x1', cumulativeGasUsed: '0x1', effectiveGasPrice: '0x1',
@@ -405,5 +412,48 @@ test('the testnet gateway addresses and factory are named in networks', () => {
   assert.deepEqual(
     agentRegistryAbi.map((f) => f.name).sort(),
     ['available', 'priceOf', 'resolve'],
+  );
+});
+
+// ── paths the happy-path tests do not reach ──
+
+test('agentProfile refuses a non-object outputSchema and non-string tags', () => {
+  const [t] = tools;
+  assert.throws(() => agentProfile({ description: 'd', tools: [{ ...t, outputSchema: 'x' as any }] }), /tool summarise: outputSchema must be an object/);
+  assert.throws(() => agentProfile({ description: 'd', tools: [{ ...t, tags: [1] as any }] }), /tool summarise: tags are strings/);
+  assert.throws(() => agentProfile({ description: 'd', tools: [{ ...t, tags: 'research' as any }] }), /tags are strings/);
+});
+
+test('revertReason decodes the contracts\' custom errors, through nested causes, and falls back to the message', () => {
+  const abi = parseAbi(['error NameTaken(uint256 tokenId)', 'error InsufficientPayment(uint256 required, uint256 sent)', 'error Other(uint256)']);
+  const taken = encodeErrorResult({ abi, errorName: 'NameTaken', args: [7n] });
+  assert.equal(revertReason({ data: taken }), 'NameTaken(7)');
+  // viem nests the revert data: error.cause.data.data
+  const pay = encodeErrorResult({ abi, errorName: 'InsufficientPayment', args: [10n, 3n] });
+  assert.equal(revertReason({ shortMessage: 'reverted', cause: { cause: { data: { data: pay } } } }), 'InsufficientPayment(10, 3)');
+  // Not one of ours: the short message, else the message, else the value.
+  const other = encodeErrorResult({ abi, errorName: 'Other', args: [1n] });
+  assert.equal(revertReason({ data: other, shortMessage: 'execution reverted' }), 'execution reverted');
+  assert.equal(revertReason(new Error('boom')), 'boom');
+  assert.equal(revertReason('plain'), 'plain');
+});
+
+test('createAgent fails loudly when the receipt has no AgentCreated, or the name does not resolve to the new agent', async () => {
+  const profile = agentProfile({ description: 'd', tools });
+  const noLog = fakeChain({ noCreatedLog: true });
+  await assert.rejects(
+    createAgent(client(noLog.transport), { label: 'my-agent', model: 'llama3-8b', profile, transport: noLog.transport }),
+    /emitted no AgentCreated/,
+  );
+  const OTHER: Address = '0x0000000000000000000000000000000000000B0b';
+  const elsewhere = fakeChain({ resolvedAfter: [account.address, OTHER] });
+  await assert.rejects(
+    createAgent(client(elsewhere.transport), { label: 'my-agent', model: 'llama3-8b', profile, transport: elsewhere.transport }),
+    /my-agent\.lcai resolves to 0x0+B0b owned by .*, not the agent/i,
+  );
+  const stolen = fakeChain({ resolvedAfter: [OTHER, AGENT] });
+  await assert.rejects(
+    createAgent(client(stolen.transport), { label: 'my-agent', model: 'llama3-8b', profile, transport: stolen.transport }),
+    /not the agent/,
   );
 });

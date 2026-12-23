@@ -14,5 +14,6 @@
     "resolveJsonModule": true,
     "noEmit": true
   },
-  "include": ["src", "test", "scripts"]
+  "include": ["src", "test", "scripts"],
+  "exclude": ["scripts/pack-check-examples.ts"]
 }

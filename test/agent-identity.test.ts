@@ -352,3 +352,17 @@ test('registerAgentIdentity sends nothing when the register simulation reverts',
   await assert.rejects(registerAgentIdentity(client(reverting.transport as any), { agent, transport: reverting.transport as any }), /register would revert/);
   assert.equal(chain.raws.length, 0);
 });
+
+test('registerAgentIdentity keeps the agentId when the transfer simulation reverts, and says to run again', async () => {
+  const chain = fakeRegistry();
+  const reverting = custom({ request: async (a: any) => {
+    if (a.method === 'eth_call' && a.params[0].data.startsWith(sel('transferFrom(address,address,uint256)'))) throw new Error('execution reverted');
+    return chain.transport({}).request(a);
+  } });
+  await assert.rejects(
+    registerAgentIdentity(client(reverting as any), { agent, transport: reverting as any }),
+    /agentId \d+ is registered to 0x[0-9a-fA-F]{40}; run again to transfer it/,
+  );
+  // register went out, transferFrom did not.
+  assert.equal(chain.raws.length, 1);
+});

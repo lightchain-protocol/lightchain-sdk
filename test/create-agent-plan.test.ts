@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { type Address, decodeFunctionData, encodeAbiParameters, encodeEventTopics, type Hex, parseAbiParameters, parseEther, toFunctionSelector } from 'viem';
-import { erc8004Enabled, planTxs, simulatedAgentId } from '../scripts/create-agent-plan.ts';
+import { erc8004Enabled, planTxs, readGatewayState, simulatedAgentId } from '../scripts/create-agent-plan.ts';
 import { agentOwnerAbi, type EncodedTx, identityRegistryAbi, networks } from '../src/index.ts';
 
 const net = networks.testnet;
@@ -75,4 +75,28 @@ test('simulatedAgentId reads the agentId from the Registered log of the simulate
   assert.equal(simulatedAgentId(txs.slice(0, 4), results.slice(0, 4) as any, IDENTITY, OWNER), undefined);
   const failed = results.map((r, i) => (i === 4 ? { ...r, status: 'failure', logs: undefined } : r));
   assert.equal(simulatedAgentId(txs, failed as any, IDENTITY, OWNER), undefined);
+});
+
+test('simulatedAgentId is undefined when register was not simulated, failed, or logged nothing it can read', () => {
+  const register: EncodedTx = { name: 'register', to: IDENTITY, data: '0x', value: 0n };
+  assert.equal(simulatedAgentId([create], [{ status: 'success', logs: [] }], IDENTITY, OWNER), undefined);
+  assert.equal(simulatedAgentId([create, register], [{ status: 'success' }, { status: 'failure' }], IDENTITY, OWNER), undefined);
+  assert.equal(simulatedAgentId([create, register], [{ status: 'success' }, { status: 'success', logs: [] }], IDENTITY, OWNER), undefined);
+  assert.equal(simulatedAgentId([create, register], [{ status: 'success' }], IDENTITY, OWNER), undefined);
+});
+
+test('readGatewayState reads both delegate authorizations and the prepaid balance; refuses a network with no gateway', async () => {
+  const sel = (sig: string) => toFunctionSelector(sig);
+  const reads: Hex[] = [];
+  const rpc = {
+    readContract: async ({ functionName, args }: any) => {
+      reads.push(functionName);
+      if (functionName === 'isDelegateAuthorized') return args[1] === net.agentsGateway.submitKey;
+      if (functionName === 'prepaidBalanceOf') return args[0] === AGENT ? budget : 0n;
+      throw new Error(`unexpected ${functionName} ${sel('x()')}`);
+    },
+  } as any;
+  assert.deepEqual(await readGatewayState(rpc, net, AGENT), { submitKey: true, funded: true, facilitator: false });
+  assert.deepEqual(await readGatewayState(rpc, net, OWNER), { submitKey: true, funded: false, facilitator: false });
+  await assert.rejects(readGatewayState(rpc, { ...net, agentsGateway: undefined } as any, AGENT), /no agent gateway is known on chain 8200/);
 });
