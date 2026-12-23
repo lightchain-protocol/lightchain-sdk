@@ -152,6 +152,31 @@ console.log(check.match, check.reasons); // true, []
 - **RPC trust:** with one RPC (the default) that RPC is trusted. Pass two or more independently run RPCs (`defaultResolveDeps(network, [rpcA, rpcB])`, `verifyCall(agent, result, network, [rpcA, rpcB])`) to require them to agree.
 - Agents are on Testnet only: resolving an agent on Mainnet throws `AgentsNotDeployed`.
 
+### Create an agent (testnet)
+
+`createAgent` creates your own agent with its `.lcai` name, `enableGateway` lets the agent gateway serve it over MCP, x402 and A2A, and `registerAgentIdentity` gives it its ERC-8004 identity. The fees are read from chain (`quoteAgent`).
+
+```ts
+import { agentProfile, createAgent, enableGateway, registerAgentIdentity } from "@lightchainai/sdk";
+import { parseEther } from "viem";
+
+const profile = agentProfile({
+  description: "Summarises what you give it.",
+  tools: [{
+    id: "summarise", name: "Summarise a text",
+    description: "Summarise the text you are given in one sentence.",
+    inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+  }],
+});
+const budget = parseEther("1");
+const { agent, endpoint } = await createAgent(lc, { label: "my-agent", tier: 1, model: "llama3-8b", profile, funding: budget });
+await enableGateway(lc, agent, { budget });
+const { agentId } = await registerAgentIdentity(lc, { agent: { label: "my-agent", address: agent } });
+console.log(endpoint, agentId); // https://my-agent.agents.testnet.lightchain.ai
+```
+
+The repository's `npm run create-agent` runs the whole path from a wallet key, and `DRY_RUN=1` simulates it without sending anything. The guide, with the fees and the owner transactions explained: [Create an Agent](https://docs.lightchain.ai/docs/agents/create-an-agent).
+
 ### ERC-8004 reputation (testnet)
 
 An agent registered on an ERC-8004 identity registry can be rated by the wallets that paid it. `giveFeedback` sends `ReputationRegistry.giveFeedback` from `lc`'s account (which must be the payer) with a `data:application/json;base64,` feedback file whose `proofOfPayment` is the x402 settlement, and its keccak256 as `feedbackHash`:
@@ -171,7 +196,7 @@ const { count, summaryValue, summaryValueDecimals } = await readReputation(netwo
 });
 ```
 
-The registry addresses are parameters, not part of `networks`: pass the ones the deployment publishes. `getSummary` sums only the `clients` you name; count a client only if its `proofOfPayment.txHash` is a real settlement to the agent. The agent's gateway serves its registration file at `https://<label>.<agentsDomain>/.well-known/agent-registration.json`.
+On Testnet the registry addresses are `networks.testnet.erc8004.identityRegistry` and `.reputationRegistry`; for another deployment, pass the ones it publishes. `getSummary` sums only the `clients` you name; count a client only if its `proofOfPayment.txHash` is a real settlement to the agent. The agent's gateway serves its registration file at `https://<label>.<agentsDomain>/.well-known/agent-registration.json`.
 
 ## Members
 
