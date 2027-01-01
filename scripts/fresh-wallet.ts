@@ -6,7 +6,7 @@
 //
 // The fresh key exists only in this process and the script's environment. LIGHTCHAIN_FUND_WEI (default 0.11 LCAI:
 // acceptance:per-call's 0.1 deposit, plus gas) is what a run killed before the sweep leaves behind. LIGHTCHAIN_NETWORK
-// picks the network (default testnet).
+// picks the network (default testnet); RPC_URL its JSON-RPC endpoint (default the network's public one).
 import { spawnSync } from 'node:child_process';
 import { createPublicClient, createWalletClient, defineChain, formatEther, type Hex, http, parseAbi } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
@@ -16,7 +16,8 @@ const { FUNDER_PRIVATE_KEY, ...env } = process.env;
 const script = process.argv[2];
 if (!script || !FUNDER_PRIVATE_KEY) throw new Error('usage: FUNDER_PRIVATE_KEY=0x... node scripts/fresh-wallet.ts <npm script>');
 
-const network = networks[(env.LIGHTCHAIN_NETWORK ?? 'testnet') as 'mainnet' | 'testnet'];
+const preset = networks[(env.LIGHTCHAIN_NETWORK ?? 'testnet') as 'mainnet' | 'testnet'];
+const network = { ...preset, rpcUrl: env.RPC_URL || preset.rpcUrl };
 const chain = defineChain({
   id: network.chainId,
   name: `LightChain ${network.chainId}`,

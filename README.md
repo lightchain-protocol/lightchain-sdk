@@ -122,6 +122,82 @@ const openai = new OpenAI({ baseURL: lc.baseURL, apiKey: lc.apiKey, fetch: lc.fe
 - **One address per client.** The address is fixed when the client is made: when the visitor switches accounts, make a new `Lightchain`. Its chain reads, such as `getBalance`, go through the wallet too.
 - **Not a smart account.** The JobRegistry takes only an ECDSA signature by the payer's own key, which a smart account can't make.
 
+## Agents (experimental, Testnet)
+
+An agent is a contract with a `.lcai` name, a model and a prepaid balance. The SDK resolves it from chain, calls its tools paying per call, and checks the answer against chain without trusting the agent's gateway:
+
+```ts
+import { privateKeyToAccount } from "viem/accounts";
+import { Lightchain, networks, resolveAgent, defaultResolveDeps, callAgent, callDeps, verifyCall } from "@lightchainai/sdk";
+
+const lc = new Lightchain({
+  network: "testnet",
+  payment: "per-call",
+  account: privateKeyToAccount(process.env.WALLET_PRIVATE_KEY as `0x${string}`),
+  maxPaymentWei: 5n * 10n ** 16n, // at most 0.05 LCAI per call
+});
+// once: await lc.deposit(10n ** 18n) — calls are paid from the prepaid balance
+
+const agent = await resolveAgent("atlas.lcai", defaultResolveDeps(networks.testnet));
+const result = await callAgent(agent, "summarise", { text: "…" }, callDeps(lc, agent));
+console.log(result.answer ?? result.output);
+
+const check = await verifyCall(agent, result, networks.testnet);
+console.log(check.match, check.reasons); // true, []
+```
+
+- **`resolveAgent`** reads `AgentRegistry.resolve` and the agent's `manifest()`, refuses a paused or retired agent, and rejects a served agent card that disagrees with chain.
+- **`callDeps(lc, agent)`** gives `callAgent` `lc.agentFetch(agent.address)`: it pays only a per-call x402 prepaid debit whose `payTo` is that agent, at most `maxPaymentWei`, bound to the exact request (a captured payment cannot pay for another request); it never deposits and never sends the API key.
+- **`verifyCall`** checks the answer's hash against the job's on-chain commitment, that the job ran in the agent's own session, that the model, worker and session match the receipt, and that the job completed.
+- **RPC trust:** with one RPC (the default) that RPC is trusted. Pass two or more independently run RPCs (`defaultResolveDeps(network, [rpcA, rpcB])`, `verifyCall(agent, result, network, [rpcA, rpcB])`) to require them to agree.
+- Agents are on Testnet only: resolving an agent on Mainnet throws `AgentsNotDeployed`.
+
+### Create an agent (testnet)
+
+`createAgent` creates your own agent with its `.lcai` name, `enableGateway` lets the agent gateway serve it over MCP, x402 and A2A, and `registerAgentIdentity` gives it its ERC-8004 identity. The fees are read from chain (`quoteAgent`).
+
+```ts
+import { agentProfile, createAgent, enableGateway, registerAgentIdentity } from "@lightchainai/sdk";
+import { parseEther } from "viem";
+
+const profile = agentProfile({
+  description: "Summarises what you give it.",
+  tools: [{
+    id: "summarise", name: "Summarise a text",
+    description: "Summarise the text you are given in one sentence.",
+    inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+  }],
+});
+const budget = parseEther("1");
+const { agent, endpoint } = await createAgent(lc, { label: "my-agent", tier: 1, model: "llama3-8b", profile, funding: budget });
+await enableGateway(lc, agent, { budget });
+const { agentId } = await registerAgentIdentity(lc, { agent: { label: "my-agent", address: agent } });
+console.log(endpoint, agentId); // https://my-agent.agents.testnet.lightchain.ai
+```
+
+The repository's `npm run create-agent` runs the whole path from a wallet key, and `DRY_RUN=1` simulates it without sending anything. The guide, with the fees and the owner transactions explained: [Create an Agent](https://docs.lightchain.ai/docs/agents/create-an-agent).
+
+### ERC-8004 reputation (testnet)
+
+An agent registered on an ERC-8004 identity registry can be rated by the wallets that paid it. `giveFeedback` sends `ReputationRegistry.giveFeedback` from `lc`'s account (which must be the payer) with a `data:application/json;base64,` feedback file whose `proofOfPayment` is the x402 settlement, and its keccak256 as `feedbackHash`:
+
+```ts
+import { giveFeedback, paymentOf, readReputation } from "@lightchainai/sdk";
+
+let settlement; // from the Lightchain option onPayment: (p) => { settlement = p }
+const result = await callAgent(agent, "summarise", { text: "…" }, callDeps(lc, agent));
+await giveFeedback(lc, {
+  reputationRegistry, identityRegistry, agentId: 22n, // the deployment's addresses and the agent's id
+  value: 90, valueDecimals: 0, tag1: "starred",
+  payment: paymentOf(result, settlement, lc.address!),
+});
+const { count, summaryValue, summaryValueDecimals } = await readReputation(networks.testnet, {
+  reputationRegistry, agentId: 22n, clients: [lc.address!],
+});
+```
+
+On Testnet the registry addresses are `networks.testnet.erc8004.identityRegistry` and `.reputationRegistry`; for another deployment, pass the ones it publishes. `getSummary` sums only the `clients` you name; count a client only if its `proofOfPayment.txHash` is a real settlement to the agent. The agent's gateway serves its registration file at `https://<label>.<agentsDomain>/.well-known/agent-registration.json`.
+
 ## Members
 
 | Mode | `apiKey` | `account` |
@@ -139,6 +215,7 @@ The constructor throws on any other combination, and on an option the mode would
 | `getBalance(delegate?)` | The account's prepaid balance; with `delegate`, also whether it is authorized and its remaining allowance. Needs `account`. |
 | `deposit(value)` | Adds `value` to the account's prepaid balance and authorizes nobody: what per-call payments pay from. Needs `account`. |
 | `depositAndAuthorize(delegate, value)` | Adds `value` to the balance, authorizes `delegate` (the API's signer) and raises its allowance by `value`. Needs `account`. |
+| `sendContract(name, { to, data, value? })` | Sends an encoded contract call from the account, after any earlier transaction of this client; resolves with the hash once it succeeded. Needs `account`. |
 | `address`, `network` | The account's address, if any, and the endpoints in use. |
 
 `deposit` and `depositAndAuthorize` resolve with the transaction hash once it succeeded on chain.
@@ -167,8 +244,10 @@ WALLET_PRIVATE_KEY=0x... npm run acceptance   # a fresh wallet: the key alone ge
 WALLET_PRIVATE_KEY=0x... LIGHTCHAIN_MODEL=gemma4:e2b npm run acceptance:per-call   # per-call mode with no key; see scripts/acceptance-per-call.ts
 FUNDER_PRIVATE_KEY=0x... LIGHTCHAIN_MODEL=gemma4:e2b npm run acceptance:per-call:fresh   # the same, from a fresh wallet FUNDER_PRIVATE_KEY funds
 WALLET_PRIVATE_KEY=0x... npm run acceptance:pool   # streaming, and two interleaved conversations in one pooled session
+npm run build && npm run pack:check   # the tarball npm would publish: its files, its exports, the README's examples against its types
+FUNDER_PRIVATE_KEY=0x... LIGHTCHAIN_FUND_WEI=2500000000000000000 npm run acceptance:create-agent:fresh   # the Create an Agent guide end to end; see scripts/acceptance-create-agent.ts
 ```
 
 The fixtures in `test/fixtures` were recorded from a local devnet with Foundry's publicly known test account 7. The per-call tests sign the scheme's test vectors (`test/fixtures/x402-vectors.json`) byte for byte, with Foundry's test account 3, as a local key and through a stand-in browser wallet. Never use either key on a real network.
 
-CI (`.github/workflows/ci.yml`) typechecks, builds and tests every pull request and every push to `main`. `acceptance.yml` runs `acceptance:pool`, then `acceptance:per-call:fresh`, against testnet every night at 03:17 UTC, and on demand from the Actions tab. It pays from the wallet in the `TESTNET_WALLET_PRIVATE_KEY` secret, which needs testnet LCAI. `acceptance:per-call:fresh` (`scripts/fresh-wallet.ts`) runs `acceptance:per-call` with a wallet made for that run, which the secret's wallet funds and which sends what it has left back: `acceptance:per-call` needs a wallet that never authorized a delegate. Each run's log is kept as an artifact.
+CI (`.github/workflows/ci.yml`) typechecks, builds, tests and runs `pack:check` on every pull request and every push to `main`. `acceptance.yml` runs `acceptance:pool`, then `acceptance:per-call:fresh`, against testnet every night at 03:17 UTC; `acceptance:create-agent:fresh` every Monday at 04:41 UTC (it creates a new agent, about 1.5 LCAI a run); and all three on demand from the Actions tab. It pays from the wallet in the `TESTNET_WALLET_PRIVATE_KEY` secret, which needs testnet LCAI. `acceptance:per-call:fresh` (`scripts/fresh-wallet.ts`) runs `acceptance:per-call` with a wallet made for that run, which the secret's wallet funds and which sends what it has left back: `acceptance:per-call` needs a wallet that never authorized a delegate. Each run's log is kept as an artifact.

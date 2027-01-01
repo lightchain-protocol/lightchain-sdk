@@ -21,3 +21,5 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
+      # The tarball as npm would publish it: its files, its exports, and the README's examples against its types.
+      - run: npm run pack:check

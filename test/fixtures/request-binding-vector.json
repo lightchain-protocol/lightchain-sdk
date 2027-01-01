@@ -1,0 +1,11 @@
+{
+  "description": "The request-binding vector shared by the SDK, the gateway and the facilitator. requestDigest = keccak256(canon), canon = JSON of {bodyHash, method, toolId, url} in that key order; nonce = keccak256(abi.encode(bytes32 requestDigest, bytes32 salt)).",
+  "body": "{\"text\":\"hello\"}",
+  "method": "POST",
+  "url": "https://atlas.agents.testnet.lightchain.ai/v1/call/summarise",
+  "toolId": "summarise",
+  "bodyHash": "0x63c0ff7bbe8ff2433988310aa2e2dc7bdb8bf25aa0e519c37f84fdaa8783e63e",
+  "requestDigest": "0xd31125813fd9abebd0e4b578cc4659de495f5cfc37ebbe085a4a9bf8f0c26bbd",
+  "salt": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "nonce": "0x15672532aaff8528069c9be976c4847eb175aa41612187e1992c69f3a8d49f17"
+}

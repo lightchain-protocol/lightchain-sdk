@@ -6,6 +6,8 @@ name: Testnet acceptance
 on:
   schedule:
     - cron: '17 3 * * *'
+    # Weekly: create-agent spends about 1.5 LCAI a run (the agent's fees and budget stay with it).
+    - cron: '41 4 * * 1'
   workflow_dispatch:
 
 permissions:
@@ -15,6 +17,7 @@ concurrency: testnet-acceptance
 
 jobs:
   pool:
+    if: ${{ github.event.schedule != '41 4 * * 1' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -25,6 +28,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run acceptance:pool 2>&1 | tee acceptance-pool.log
+        shell: bash  # -eo pipefail: a failing run fails the step despite | tee
         env:
           WALLET_PRIVATE_KEY: ${{ secrets.TESTNET_WALLET_PRIVATE_KEY }}
           LIGHTCHAIN_NETWORK: testnet
@@ -37,7 +41,7 @@ jobs:
   # After pool, not beside it: both send from the same wallet, and two jobs at once would race for its nonce.
   per-call:
     needs: pool
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event.schedule != '41 4 * * 1' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -48,6 +52,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run acceptance:per-call:fresh 2>&1 | tee acceptance-per-call.log
+        shell: bash  # -eo pipefail: a failing run fails the step despite | tee
         env:
           FUNDER_PRIVATE_KEY: ${{ secrets.TESTNET_WALLET_PRIVATE_KEY }}
           LIGHTCHAIN_NETWORK: testnet
@@ -57,3 +62,29 @@ jobs:
         with:
           name: acceptance-per-call-${{ github.run_id }}
           path: acceptance-per-call.log
+
+  # A newcomer's path from the Create an Agent guide: create, gateway, ERC-8004 identity, MCP and x402 calls,
+  # verify. After per-call: the same funder wallet, so never two at once.
+  create-agent:
+    needs: per-call
+    if: ${{ !cancelled() && github.event.schedule != '17 3 * * *' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run acceptance:create-agent:fresh 2>&1 | tee acceptance-create-agent.log
+        shell: bash  # -eo pipefail: a failing run fails the step despite | tee
+        env:
+          FUNDER_PRIVATE_KEY: ${{ secrets.TESTNET_WALLET_PRIVATE_KEY }}
+          LIGHTCHAIN_NETWORK: testnet
+          LIGHTCHAIN_FUND_WEI: '2500000000000000000'
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: acceptance-create-agent-${{ github.run_id }}
+          path: acceptance-create-agent.log

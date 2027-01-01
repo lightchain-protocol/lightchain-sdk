@@ -12,11 +12,14 @@ import {
   type JsonRpcAccount,
   type LocalAccount,
   type PublicClient,
+  stringToBytes,
   type Transport,
   type WalletClient,
 } from 'viem';
 import { jobRegistryAbi } from './abi.ts';
 import { type Network, networks } from './networks.ts';
+import { canonicalJson } from './quorum.ts';
+import { bindingNonce, boundToolId, randomSalt, requestDigestOf } from './request-binding.ts';
 
 export type LightchainOptions = {
   /** `mainnet`, `testnet`, or the endpoints of another network (a devnet). */
@@ -121,11 +124,66 @@ type X402Accept = {
   asset?: unknown;
   payTo?: unknown;
   maxTimeoutSeconds?: unknown;
-  extra?: { name?: unknown; version?: unknown; facilitatorAddress?: unknown };
+  extra?: { name?: unknown; version?: unknown; facilitatorAddress?: unknown; requestDigest?: unknown };
 };
+
+/** A payment bound to its request: the nonce it signs, and the salt that, with the request's digest, derives it. */
+type Binding = { nonce: Hex; salt: Hex };
 
 /** A /v1 402 body: OpenAI's error, with the ways to pay in `accepts`. */
 type PaymentRequired = { error?: { message?: string; code?: string; accepts?: (DelegateAccept | X402Accept)[] } };
+
+/** An agent gateway's 402 body: `error` is a string reason, the ways to pay are top-level `accepts`. */
+type GatewayPaymentRequired = { error?: unknown; message?: unknown; accepts?: unknown };
+
+/** A non-empty array of objects, or undefined. */
+const offersIn = (value: unknown): (DelegateAccept | X402Accept)[] | undefined =>
+  Array.isArray(value) && value.length > 0 && value.every((a) => a !== null && typeof a === 'object' && !Array.isArray(a))
+    ? (value as (DelegateAccept | X402Accept)[])
+    : undefined;
+
+/** The offers of an x402 PAYMENT-REQUIRED header (base64 JSON), or undefined when it is missing or malformed. */
+function headerOffers(response: Response) {
+  const header = response.headers.get('payment-required');
+  if (!header) return undefined;
+  try {
+    return offersIn((JSON.parse(fromBase64(header.trim())) as { accepts?: unknown } | null)?.accepts);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * An agent's 402 offers, from the PAYMENT-REQUIRED header, else the body's
+ * top-level `accepts`, else its `error.accepts`. `disagree` when the header and
+ * the body both offer and their prepaid-debit offers differ.
+ */
+function agentOffers(response: Response, body: unknown) {
+  const b = (body !== null && typeof body === 'object' ? body : {}) as GatewayPaymentRequired & PaymentRequired;
+  const fromHeader = headerOffers(response);
+  const fromBody = offersIn(b.accepts) ?? offersIn(typeof b.error === 'object' ? b.error?.accepts : undefined);
+  const debit = (offers?: (DelegateAccept | X402Accept)[]) => canonicalJson(offers?.find((a) => a.scheme === X402_SCHEME) ?? null);
+  const disagree = !!fromHeader && !!fromBody && debit(fromHeader) !== debit(fromBody);
+  return { accepts: fromHeader ?? fromBody ?? [], disagree };
+}
+
+/** A 402 body with "Not paid by the SDK: …" in its message, whichever shape the body has. */
+function refusalBody(body: unknown, reason: string): object {
+  const b = body !== null && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+  const error = b.error;
+  if (error !== null && typeof error === 'object' && !Array.isArray(error)) {
+    const { message } = error as { message?: unknown };
+    return { ...b, error: { ...error, message: `Not paid by the SDK: ${reason} ${typeof message === 'string' ? message : ''}`.trim() } };
+  }
+  if (error === undefined && !('message' in b)) return { ...b, error: { message: `Not paid by the SDK: ${reason}` } };
+  return { ...b, message: `Not paid by the SDK: ${reason}` };
+}
+
+/**
+ * How one fetch may pay a 402: the way (`delegate` deposits, `per-call` signs)
+ * and, for an agent's gateway, the only payTo it may sign for.
+ */
+type PayPolicy = { scheme: 'delegate' | 'per-call'; payTo?: Address };
 
 /** LightChain's x402 scheme, prepaid-debit: its EIP-712 domain and type. */
 const X402_SCHEME = 'prepaid-debit';
@@ -277,10 +335,32 @@ export class Lightchain {
    * lands deposit more than one of them needs. It stays in the wallet's
    * prepaid balance.
    */
-  fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+  fetch = (input: string | URL | Request, init?: RequestInit): Promise<Response> =>
+    this.#payingFetch(input, init, { scheme: this.#payment });
+
+  /** A fetch for calling one agent's gateway. It never sends the API key, never makes a delegate deposit, and pays a 402 only with a per-call x402 prepaid-debit whose payTo is `agent`, capped by maxPaymentWei. Any other 402 is returned unpaid.
+   *
+   * When the offer names `extra.requestDigest`, the payment is bound to the request: it is paid only
+   * if the request being sent has that digest (`requestDigestOf`), and the authorization's nonce is
+   * `bindingNonce(digest, salt)` for a fresh salt, sent as `requestBinding.salt` in the payload. A
+   * request that cannot be bound (a streamed body, an A2A call with no `metadata.skillId`) is not paid.
+   */
+  agentFetch(agent: Address): typeof fetch {
+    if (typeof agent !== 'string' || !isAddress(agent)) throw new Error(`agentFetch needs the agent's address, not ${agent}.`);
+    const policy: PayPolicy = { scheme: 'per-call', payTo: agent };
+    return (input, init) => this.#payingFetch(input as string | URL | Request, init, policy);
+  }
+
+  /**
+   * `fetch`, under a policy: which way a 402 may be paid and, for an agent's
+   * gateway (`payTo` set), whom it may pay. With `payTo`, no request carries
+   * an Authorization header, and a payment to anyone else is refused.
+   */
+  async #payingFetch(input: string | URL | Request, init: RequestInit | undefined, policy: PayPolicy): Promise<Response> {
+    const agent = policy.payTo;
     // init's headers replace a Request's own, so this sets the key, or drops it, either way.
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-    if (this.#keyless) headers.delete('authorization');
+    if (this.#keyless || agent) headers.delete('authorization');
     // The key goes to the network's API, never to another host this fetch is pointed at.
     else if (new URL(input instanceof Request ? input.url : input).origin === new URL(this.baseURL).origin) {
       headers.set('authorization', `Bearer ${this.#apiKey}`);
@@ -292,24 +372,38 @@ export class Lightchain {
     // No account, nothing to pay with: the 402 goes to the caller, and a human tops up in the chat.
     if (response.status !== 402 || !wallet) return response;
     const body = (await response.clone().json().catch(() => null)) as PaymentRequired | null;
-    const perCall = this.#payment === 'per-call';
-    const accepts = body?.error?.accepts ?? [];
+    const perCall = policy.scheme === 'per-call';
+    // An agent's gateway sends x402's PAYMENT-REQUIRED header and top-level accepts; the API, OpenAI's error.accepts.
+    const offers = agent ? agentOffers(response, body) : { accepts: body?.error?.accepts ?? [], disagree: false };
+    const { accepts } = offers;
     const accept = accepts.find((a) => a?.scheme === (perCall ? X402_SCHEME : 'delegate'));
     // In per-call mode a 402 that only offers the delegate way is a missing payment too: say why it stays unpaid.
-    if (!accept && !(perCall && accepts.some((a) => a?.scheme === 'delegate'))) return response;
+    if (!accept && !offers.disagree && !(perCall && accepts.some((a) => a?.scheme === 'delegate'))) return response;
     await response.body?.cancel();
     let payment = '';
     try {
-      if (!accept) throw new Error('payment is "per-call", and the 402 offers no prepaid-debit payment.');
-      if (perCall) payment = await this.#signPayment(wallet, accept as X402Accept);
-      else {
+      if (offers.disagree) throw new Error("the 402's header and body disagree.");
+      if (!accept) {
+        throw new Error(agent ? "the agent's 402 offers no prepaid-debit payment." : 'payment is "per-call", and the 402 offers no prepaid-debit payment.');
+      }
+      if (perCall) {
+        const { payTo } = accept as X402Accept;
+        if (agent && !sameAddress(payTo, agent)) throw new Error(`the 402 pays ${payTo}, not the agent ${agent}.`);
+        // An agent's gateway may bind the payment to the request; public fetch never binds.
+        const binding = agent && (accept as X402Accept).extra?.requestDigest !== undefined
+          ? await bindingFor(input, init, again, (accept as X402Accept).extra!.requestDigest)
+          : undefined;
+        payment = await this.#signPayment(wallet, accept as X402Accept, binding);
+      } else {
         const deposit = this.#checkDelegateOffer(wallet.account, accept as DelegateAccept);
         const hash = await this.depositAndAuthorize(deposit.delegate, deposit.value);
         this.#onDeposit?.({ hash, ...deposit });
       }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      const refused = { ...body, error: { ...body!.error, message: `Not paid by the SDK: ${reason} ${body!.error!.message ?? ''}`.trim() } };
+      const refused = agent
+        ? refusalBody(body, reason)
+        : { ...body, error: { ...body!.error, message: `Not paid by the SDK: ${reason} ${body!.error!.message ?? ''}`.trim() } };
       const headers = new Headers(response.headers);
       headers.delete('content-length');
       return new Response(JSON.stringify(refused), { status: 402, headers });
@@ -323,7 +417,7 @@ export class Lightchain {
     const settled = settlementOf(paid);
     if (settled) this.#onPayment?.(settled);
     return paid;
-  };
+  }
 
   /**
    * Sends JobRegistry.depositAndAuthorize(delegate) with `value`: adds it to
@@ -344,6 +438,16 @@ export class Lightchain {
    */
   deposit(value: bigint): Promise<Hex> {
     return this.#send('deposit', (wallet) => wallet.writeContract({ ...this.#registry, functionName: 'deposit', value }));
+  }
+
+  /**
+   * Sends a contract call (`data`, already encoded) to `to` from the account,
+   * after any transaction this client sent before it, and resolves with its
+   * hash once it succeeded on chain. `name` labels the errors. Without an
+   * account it rejects and sends nothing.
+   */
+  sendContract(name: string, tx: { to: Address; data: Hex; value?: bigint }): Promise<Hex> {
+    return this.#send(name, (wallet) => wallet.sendTransaction({ to: tx.to, data: tx.data, value: tx.value ?? 0n }));
   }
 
   /** Sends a transaction once the one before it is done, and waits for it to succeed. */
@@ -402,10 +506,12 @@ export class Lightchain {
    * The PAYMENT-SIGNATURE for a 402's prepaid-debit requirements, once they
    * name this network, its JobRegistry and the scheme's domain, and ask for
    * at most maxPaymentWei: a debit authorization of that amount, valid for
-   * maxTimeoutSeconds, with a fresh random nonce. The wallet client signs it:
-   * a local account by itself, a JSON-RPC one by eth_signTypedData_v4 to its wallet.
+   * maxTimeoutSeconds, with a fresh random nonce, or, given a `binding`, its
+   * nonce, with its salt beside the signature as `requestBinding`. The wallet
+   * client signs it: a local account by itself, a JSON-RPC one by
+   * eth_signTypedData_v4 to its wallet.
    */
-  async #signPayment(wallet: WalletClient<Transport, Chain, Signer>, accept: X402Accept): Promise<string> {
+  async #signPayment(wallet: WalletClient<Transport, Chain, Signer>, accept: X402Accept, binding?: Binding): Promise<string> {
     const { network, asset, amount, payTo, maxTimeoutSeconds: timeout, extra } = accept;
     const chain = `eip155:${this.network.chainId}`;
     if (network !== chain) throw new Error(`the 402 is for network ${network}, not ${chain}.`);
@@ -427,7 +533,7 @@ export class Lightchain {
     }
     // The cap is the amount asked, not maxPaymentWei: the server debits the fee, at most the cap.
     const deadline = BigInt(Math.floor(Date.now() / 1000) + timeout);
-    const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+    const nonce = binding?.nonce ?? bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
     const message = { payer: wallet.account.address, payTo, facilitator, maxAmount, deadline, nonce };
     const signature = await wallet.signTypedData({
       domain: { ...DEBIT_DOMAIN, chainId: this.network.chainId, verifyingContract: this.network.jobRegistry },
@@ -437,6 +543,41 @@ export class Lightchain {
     });
     const authorization = { ...message, maxAmount: maxAmount.toString(), deadline: deadline.toString() };
     // `accepted` is the requirements verbatim: the server compares them field by field.
-    return toBase64(JSON.stringify({ x402Version: 2, accepted: accept, payload: { signature, authorization } }));
+    const payload = { signature, authorization, ...(binding && { requestBinding: { salt: binding.salt } }) };
+    return toBase64(JSON.stringify({ x402Version: 2, accepted: accept, payload }));
   }
+}
+
+/**
+ * The binding for a 402 whose offer names `requestDigest`: once the request
+ * being sent has that digest, a fresh salt and the nonce it derives. Throws,
+ * with the reason, when the digests differ or the request cannot be bound.
+ * `again` is the request still unsent, for reading a Request's body.
+ */
+async function bindingFor(
+  input: string | URL | Request,
+  init: RequestInit | undefined,
+  again: string | URL | Request,
+  requestDigest: unknown,
+): Promise<Binding> {
+  const url = input instanceof Request ? input.url : String(input);
+  const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+  const body = await bodyBytes(init, again);
+  const digest = requestDigestOf({ url, method, body, toolId: boundToolId(url, body) });
+  if (typeof requestDigest !== 'string' || requestDigest.toLowerCase() !== digest) {
+    throw new Error("the 402's requestDigest does not match this request.");
+  }
+  const salt = randomSalt();
+  return { nonce: bindingNonce(digest, salt), salt };
+}
+
+/** The bytes of the body being sent: init's, else the Request's; a stream, form or blob in init cannot be hashed ahead. */
+async function bodyBytes(init: RequestInit | undefined, again: string | URL | Request): Promise<Uint8Array> {
+  const body = init?.body;
+  if (body === undefined) return again instanceof Request ? new Uint8Array(await again.clone().arrayBuffer()) : new Uint8Array();
+  if (body === null) return new Uint8Array();
+  if (typeof body === 'string') return stringToBytes(body);
+  if (body instanceof ArrayBuffer) return new Uint8Array(body);
+  if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+  throw new Error('cannot bind a request whose body is a stream, form or blob: its bytes cannot be hashed before it is sent.');
 }
